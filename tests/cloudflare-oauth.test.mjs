@@ -1,0 +1,444 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { Hono } from "hono";
+import { requireSameOrigin } from "../src/worker/api/csrf.ts";
+import { createCloudflareApi } from "../src/worker/api/cloudflare.ts";
+
+const origin = "https://example.com";
+const base = origin + "/api/cloudflare";
+const oauth = "https://dash.cloudflare.com/oauth2/";
+const rest = "https://api.cloudflare.com/client/v4";
+const key = "cf_oauth_connection";
+const scopes = "offline_access user-details.read zone.read zone-settings.read zone-settings.write email-routing-rule.read email-routing-rule.write email-sending.read email-sending.write";
+const connection = {
+  access_token: "access-placeholder",
+  refresh_token: "refresh-placeholder",
+  expires_at: Date.now() + 3600_000,
+  scope: scopes,
+  connected_at: new Date().toISOString(),
+  user_id: "user", user_email: "user@example.com", account_name: null,
+};
+const ok = (result, result_info) => Response.json({ success: true, result, result_info });
+const fail = (status) => Response.json({ success: false, errors: [{ message: "access-placeholder" }] }, { status });
+const privateData = /access_token|refresh_token|client_secret|(?:secret|refresh|access)-placeholder/;
+
+function fixture(handler = () => fail(500)) {
+  const data = new Map();
+  const writes = [];
+  const calls = [];
+  const env = {
+    CLOUDFLARE_OAUTH_CLIENT_ID: "client",
+    CLOUDFLARE_OAUTH_CLIENT_SECRET: "secret-placeholder",
+    OAUTH_KV: {
+      async get(k, type) {
+        assert.equal(type, "json");
+        return data.get(k) ?? null;
+      },
+      async put(k, value, options) {
+        data.set(k, JSON.parse(value));
+        writes.push({ k, options });
+      },
+      async delete(k) { data.delete(k); },
+    },
+  };
+  const app = new Hono();
+  app.use("*", requireSameOrigin);
+  app.route("/api/cloudflare", createCloudflareApi(async (url, init) => {
+    const req = new Request(url, init);
+    calls.push(req);
+    return handler(req);
+  }));
+  const get = (path, headers) => app.request(base + path, { headers }, env);
+  const post = (path, body, from = origin) => app.request(base + path, {
+    method: "POST", headers: { Origin: from, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }, env);
+  return { env, data, writes, calls, app, get, post };
+}
+
+async function begin(f, returnTo = "") {
+  const res = await f.get("/oauth/start?return_to=" + encodeURIComponent(returnTo));
+  assert.equal(res.status, 302);
+  const url = new URL(res.headers.get("location"));
+  const state = url.searchParams.get("state");
+  const cookie = res.headers.get("set-cookie").split(";")[0];
+  return {
+    url, state, cookie,
+    callback: (params = "code=one") => f.get("/oauth/callback?state=" + state + "&" + params, { cookie }),
+  };
+}
+
+test("missing either credential keeps the manual flow available and writes nothing", async () => {
+  for (const name of ["CLOUDFLARE_OAUTH_CLIENT_ID", "CLOUDFLARE_OAUTH_CLIENT_SECRET"]) {
+    const f = fixture();
+    delete f.env[name];
+    assert.deepEqual(await (await f.get("/status")).json(), {
+      configured: false, connected: false, user_email: null, connected_at: null,
+      scopes: [], worker_name: "mailroom",
+    });
+    assert.equal((await f.get("/oauth/start")).status, 503);
+    assert.equal(f.writes.length, 0);
+  }
+});
+
+test("start enforces transport, same origin, 32-byte state, TTL and S256", async () => {
+  const f = fixture();
+  for (const headers of [{ Origin: "https://other.example.com" }, { "Sec-Fetch-Site": "cross-site" }]) {
+    assert.equal((await f.get("/oauth/start", headers)).status, 403);
+  }
+  const start = (host) => f.app.request("http://" + host + "/api/cloudflare/oauth/start", {}, f.env);
+  assert.equal((await start("localhost.example.com")).status, 403);
+  assert.equal(f.writes.length, 0);
+  for (const host of ["localhost:5173", "127.0.0.1"]) assert.equal((await start(host)).status, 302);
+  const { url, state } = await begin(f);
+  assert.equal(url.origin + url.pathname, oauth + "auth");
+  assert.match(state, /^[\w-]{43}$/);
+  assert.deepEqual(f.writes.at(-1), { k: "cf_oauth_state:" + state, options: { expirationTtl: 600 } });
+  const saved = f.data.get("cf_oauth_state:" + state);
+  assert.match(saved.code_verifier, /^[\w-]{43,128}$/);
+  assert.notEqual(saved.code_verifier, state);
+  assert.ok(saved.created_at <= Date.now());
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    client_id: "client", response_type: "code", scope: scopes, state,
+    redirect_uri: base + "/oauth/callback", code_challenge_method: "S256",
+    code_challenge: createHash("sha256").update(saved.code_verifier).digest("base64url"),
+  });
+});
+
+test("callback consumes browser-bound state before token exchange, and exposes only public fields", async () => {
+  let consumed;
+  const f = fixture((req) => {
+    consumed = !f.data.has("cf_oauth_state:" + state);
+    return req.url === oauth + "token"
+      ? Response.json({ access_token: connection.access_token, refresh_token: connection.refresh_token, expires_in: 3600, scope: scopes })
+      : ok({ id: "user", email: connection.user_email });
+  });
+  const { state, callback } = await begin(f, "/settings/general?from=setup");
+  const saved = f.data.get("cf_oauth_state:" + state);
+  const res = await callback();
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get("location"), "/settings/general?from=setup&cf_oauth=connected");
+  assert.equal(consumed, true);
+  const [token, user] = f.calls;
+  assert.equal(token.url, oauth + "token");
+  assert.equal(token.method, "POST");
+  assert.match(token.headers.get("content-type"), /^application\/x-www-form-urlencoded/);
+  assert.equal(token.headers.get("authorization"), "Basic " + btoa("client:secret-placeholder"));
+  assert.deepEqual(Object.fromEntries(await token.formData()), {
+    grant_type: "authorization_code", code: "one", redirect_uri: base + "/oauth/callback",
+    code_verifier: saved.code_verifier,
+  });
+  assert.equal(user.url, rest + "/user");
+  assert.equal(user.headers.get("authorization"), "Bearer " + connection.access_token);
+  const stored = f.data.get(key);
+  assert.equal(stored.user_id, "user");
+  assert.equal(stored.refresh_token, connection.refresh_token);
+  assert.ok(stored.expires_at > Date.now());
+  const status = await (await f.get("/status")).json();
+  assert.deepEqual(status, {
+    configured: true, connected: true, scopes: scopes.split(" "), worker_name: "mailroom",
+    user_email: connection.user_email, connected_at: stored.connected_at,
+  });
+  assert.doesNotMatch(JSON.stringify([status, ...res.headers]), privateData);
+  assert.match((await callback()).headers.get("location"), /cf_oauth=error/);
+  assert.equal(f.calls.length, 2);
+});
+
+test("rejects forged, expired, cancelled and missing-code callbacks without reflecting errors", async () => {
+  const f = fixture();
+  const forged = await begin(f);
+  const expired = await begin(f);
+  f.data.get("cf_oauth_state:" + expired.state).created_at -= 601_000;
+  const cancelled = await begin(f);
+  const missing = await begin(f);
+  for (const res of [
+    await f.get("/oauth/callback?state=" + forged.state + "&code=one"),
+    await f.get("/oauth/callback?state=invalid&code=one", { cookie: forged.cookie }),
+    await expired.callback(), await cancelled.callback("error=secret-placeholder"), await missing.callback(""),
+  ]) {
+    assert.match(res.headers.get("location"), /^\/\?settings=domains&cf_oauth=error&cf_reason=/);
+    assert.doesNotMatch(res.headers.get("location"), privateData);
+  }
+  assert.ok(!f.data.has("cf_oauth_state:" + cancelled.state));
+  assert.ok(!f.data.has("cf_oauth_state:" + missing.state));
+  assert.equal(f.calls.length, 0);
+});
+
+test("unsafe return paths stay local and profile failure is optional", async () => {
+  for (const path of ["//evil.example.com", "/\\evil.example.com", "/x/..//evil.example.com", "/\t/evil.example.com", "https://evil.example.com"]) {
+    const f = fixture((req) => req.url === oauth + "token"
+      ? Response.json({ access_token: connection.access_token, expires_in: 3600 })
+      : fail(500));
+    const res = await (await begin(f, path)).callback();
+    assert.equal(res.headers.get("location"), "/?settings=domains&cf_oauth=connected");
+    assert.equal(f.data.get(key).user_email, null);
+  }
+  const f = fixture(() => fail(400));
+  const res = await (await begin(f)).callback();
+  assert.match(res.headers.get("location"), /cf_oauth=error/);
+  assert.doesNotMatch(res.headers.get("location"), privateData);
+  assert.equal(f.data.size, 0);
+});
+
+test("no connection and failed refresh return reconnect once without leaking credentials", async () => {
+  const f = fixture(() => fail(400));
+  const missing = await f.get("/zones");
+  assert.equal(missing.status, 401);
+  assert.deepEqual(await missing.json(), { error: "Cloudflare is not connected", reconnect_required: true });
+  f.data.set(key, { ...connection, expires_at: Date.now() - 1 });
+  const res = await f.get("/zones");
+  assert.equal(res.status, 401);
+  const body = await res.json();
+  assert.equal(body.reconnect_required, true);
+  assert.doesNotMatch(JSON.stringify(body), privateData);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.writes.length, 0);
+});
+
+test("refresh rotates once on demand and preserves the previous refresh token when omitted", async () => {
+  for (const replacement of [undefined, "rotated"]) {
+    const f = fixture((req) => req.url === oauth + "token"
+      ? Response.json({ access_token: "new", refresh_token: replacement, expires_in: 3600 })
+      : ok([]));
+    f.data.set(key, { ...connection, expires_at: Date.now() + 60_000 });
+    await f.get("/status");
+    assert.equal(f.calls.length, 0);
+    assert.equal((await f.get("/zones")).status, 200);
+    await f.get("/zones");
+    assert.equal(f.writes.length, 1);
+    assert.equal(f.data.get(key).refresh_token, replacement ?? connection.refresh_token);
+    assert.equal(f.data.get(key).scope, scopes);
+    assert.deepEqual(Object.fromEntries(await f.calls[0].formData()), {
+      grant_type: "refresh_token", refresh_token: connection.refresh_token,
+    });
+    assert.equal(f.calls[1].headers.get("authorization"), "Bearer new");
+  }
+});
+
+test("same-origin writes only, disconnect revokes and clears KV even on provider failure", async () => {
+  const f = fixture(() => { throw new Error("secret-placeholder"); });
+  f.data.set(key, connection);
+  for (const path of ["/disconnect", "/setup-inbox"]) {
+    assert.equal((await f.post(path, {}, "https://other.example.com")).status, 403);
+  }
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(await (await f.post("/disconnect")).json(), { ok: true });
+  assert.equal(f.data.size, 0);
+  assert.equal(f.calls[0].url, oauth + "revoke");
+  assert.equal((await f.calls[0].formData()).get("token"), connection.refresh_token);
+  await f.post("/disconnect");
+  assert.equal(f.calls.length, 1);
+});
+
+test("zones bound pagination and concurrency, isolate failures and match sending by name", async () => {
+  let active = 0, peak = 0;
+  const f = fixture(async (req) => {
+    const url = new URL(req.url);
+    if (url.pathname.endsWith("/zones")) {
+      const page = Number(url.searchParams.get("page"));
+      return ok(Array.from({ length: 3 }, (_, i) => ({
+        id: "z" + page + i, name: "z" + page + i + ".example.com", status: "active",
+      })), { total_pages: 7 });
+    }
+    peak = Math.max(++active, peak);
+    await new Promise((resolve) => setImmediate(resolve));
+    active--;
+    if (url.pathname.includes("/z10/")) return fail(500);
+    return url.pathname.endsWith("/routing")
+      ? ok({ enabled: true, status: "ready" })
+      : ok([{ name: "else.example.com", enabled: true }, { id: "sender", name: "Z11.example.com", enabled: true }]);
+  });
+  f.data.set(key, connection);
+  const res = await f.get("/zones");
+  const { zones } = await res.json();
+  assert.equal(f.calls[0].url, rest + "/zones?status=active&per_page=50&page=1");
+  assert.equal(zones.length, 15);
+  assert.ok(peak > 1 && peak <= 5);
+  assert.equal(zones[0].routing_status, "unknown");
+  assert.equal(zones[0].sending_enabled, "unknown");
+  assert.equal(zones[1].routing_enabled, true);
+  assert.equal(zones[1].sending_subdomain_id, "sender");
+  assert.equal(zones[2].sending_enabled, false);
+  assert.equal(f.writes.length, 0);
+});
+
+const input = { domain: " Example.COM ", local_part: " Support " };
+const workerRule = {
+  name: "Mailroom: support@example.com", enabled: true,
+  matchers: [{ type: "literal", field: "to", value: "support@example.com" }],
+  actions: [{ type: "worker", value: ["mailroom"] }],
+};
+const route = rest + "/zones/z1/email/routing";
+const senders = rest + "/zones/z1/email/sending/subdomains";
+const sender = { id: "s1", name: "example.com", enabled: true };
+const senderDns = senders + "/s1/dns";
+
+function setupFixture(t, overrides = {}) {
+  const sqlite = new DatabaseSync(":memory:");
+  t.after(() => sqlite.close());
+  for (const file of readdirSync("migrations").filter((file) => file.endsWith(".sql")).sort()) {
+    sqlite.exec(readFileSync("migrations/" + file, "utf8"));
+  }
+  let rule;
+  let enabled = false;
+  let sending = false;
+  const writes = [];
+  const f = fixture(async (req) => {
+    const path = req.method + " " + req.url;
+    if (req.method !== "GET") writes.push([path, await req.text()]);
+    if (overrides[path]) return overrides[path]();
+    switch (path) {
+      case "GET " + rest + "/zones?name=example.com&status=active":
+        return ok([{ id: "z1", name: "example.com", status: "active" }]);
+      case "GET " + route: return ok({ enabled, name: "example.com" });
+      case "POST " + route + "/dns": enabled = true; return ok({ enabled });
+      case "GET " + route + "/rules?per_page=50":
+        return ok([{ matchers: [{ type: "all" }] }, ...(rule ? [rule] : [])]);
+      case "POST " + route + "/rules": rule = workerRule; return ok(rule);
+      case "GET " + senders: return ok(sending ? [sender] : []);
+      case "POST " + senders: sending = true; return ok(sender);
+      case "GET " + senderDns + "/status": return ok({ status: "unconfigured" });
+      case "POST " + senderDns: return ok({ status: "unconfigured" });
+      default: return fail(404);
+    }
+  });
+  f.data.set(key, connection);
+  f.env.DB = {
+    prepare(sql) {
+      return { bind: (...values) => () => ({ results: sqlite.prepare(sql).all(...values) }) };
+    },
+    async batch(statements) {
+      sqlite.exec("BEGIN");
+      try {
+        const result = statements.map((run) => run());
+        sqlite.exec("COMMIT");
+        return result;
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+    },
+  };
+  return { ...f, sqlite, writes, setup: (body = input) => f.post("/setup-inbox", body) };
+}
+
+test("setup validates inputs before any provider call or database write", async (t) => {
+  const f = setupFixture(t);
+  for (const body of [null, {}, ...["", "a", "a..com", "-a.com", "https://example.com", 1].map(domain => ({ ...input, domain })),
+    ...["", ".hi", "hi..there", "to@", "a".repeat(65), {}].map(local_part => ({ ...input, local_part })),
+    { ...input, zone_id: "../user" }]) {
+    assert.equal((await f.setup(body)).status, 400);
+  }
+  assert.equal(f.calls.length, 0);
+  assert.equal(f.sqlite.prepare("SELECT count(*) n FROM domains").get().n, 0);
+});
+
+test("enables routing, creates one literal rule, adds sending and registers idempotently", async (t) => {
+  const f = setupFixture(t);
+  f.sqlite.exec("INSERT INTO domains (name) VALUES ('example.com')");
+  const res = await f.setup();
+  assert.equal(res.status, 200);
+  const { domain, mailbox, steps } = await res.json();
+  assert.equal(domain.status, "active");
+  assert.equal(domain.inbox_count, 1);
+  assert.equal(mailbox.address, "support@example.com");
+  assert.equal(steps.routing.status, "enabled");
+  assert.equal(steps.rule.status, "created");
+  assert.equal(steps.sending.status, "enabled_pending_dns");
+  assert.equal(steps.registration.status, "registered");
+  assert.deepEqual(f.writes.map(([path, body]) => [path, body && JSON.parse(body)]), [
+    ["POST " + route + "/dns", { name: "example.com" }],
+    ["POST " + route + "/rules", workerRule],
+    ["POST " + senders, { name: "example.com" }],
+    ["POST " + senderDns, ""],
+  ]);
+  f.sqlite.exec("UPDATE mailboxes SET agent_mode = 'draft'");
+  const second = await (await f.setup({ ...input, zone_id: "z1" })).json();
+  assert.equal(second.mailbox.id, mailbox.id);
+  assert.equal(second.mailbox.agent_mode, "draft");
+  assert.deepEqual(second.domain, domain);
+  assert.equal(second.steps.rule.status, "already_configured");
+  assert.equal(f.writes.length, 5);
+  assert.equal(f.writes[4][0], "POST " + senderDns);
+  assert.equal(f.calls.filter((r) => r.url.includes("?name=")).length, 1);
+});
+
+const ready = {
+  ["GET " + route]: () => ok({ enabled: true }),
+  ["GET " + senders]: () => ok([{ ...sender, name: "EXAMPLE.COM" }]),
+  ["GET " + senderDns + "/status"]: () => ok({ status: "ready", errors: [] }),
+};
+
+test("paginated mixed-case match honors the configured Worker and ready DNS", async (t) => {
+  const f = setupFixture(t, {
+    ...ready,
+    ["GET " + route + "/rules?per_page=50"]: () => ok([], { total_pages: 2 }),
+    ["GET " + route + "/rules?per_page=50&page=2"]: () => ok([{
+      ...workerRule, matchers: [{ type: "literal", field: "to", value: "SUPPORT@example.com" }],
+      actions: [{ type: "worker", value: ["custom"] }],
+    }]),
+  });
+  f.env.CLOUDFLARE_WORKER_NAME = "custom";
+  const body = await (await f.setup()).json();
+  assert.equal(body.steps.rule.status, "already_configured");
+  assert.equal(body.steps.sending.status, "ready");
+  assert.equal(body.mailbox.address, "support@example.com");
+  assert.deepEqual(f.writes, []);
+});
+
+test("forward, disabled and other Worker rules are never overwritten or registered", async (t) => {
+  for (const fields of [
+    { actions: [{ type: "forward", value: ["private@example.com"] }] },
+    { enabled: false },
+    { actions: [{ type: "worker", value: ["another"] }] },
+  ]) {
+    const f = setupFixture(t, {
+      ...ready,
+      ["GET " + route + "/rules?per_page=50"]: () => ok([{ ...workerRule, ...fields }]),
+    });
+    const res = await f.setup();
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.steps.rule.status, "conflict");
+    assert.match(body.steps.rule.detail, /forward|disabled|another worker/i);
+    assert.doesNotMatch(JSON.stringify(body), /private@example/);
+    assert.equal(body.steps.registration.status, "skipped");
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.sqlite.prepare("SELECT count(*) n FROM domains").get().n, 0);
+  }
+});
+
+test("routing errors fail closed; sending failures and manual DNS fixes still allow registration", async (t) => {
+  for (const [path, code, step, status] of [
+    ["GET " + route, 500, "routing", "failed"],
+    ["GET " + route + "/rules?per_page=50", 500, "rule", "failed"],
+    ["POST " + route + "/rules", 400, "rule", "failed"],
+    ["POST " + senders, 500, "sending", "failed"],
+    ["POST " + senderDns, 409, "sending", "manual_action_required"],
+  ]) {
+    const f = setupFixture(t, { [path]: () => fail(code) });
+    const res = await f.setup();
+    const body = await res.json();
+    assert.doesNotMatch(JSON.stringify(body), privateData);
+    assert.equal(body.steps[step].status, status);
+    assert.ok(body.steps[step].detail.length > 5);
+    assert.equal(res.status, step === "sending" ? 200 : 502);
+    assert.equal(f.sqlite.prepare("SELECT count(*) n FROM mailboxes").get().n, step === "sending" ? 1 : 0);
+  }
+});
+
+test("a mismatched zone or failed D1 batch cannot leave a partial registration", async (t) => {
+  const mismatch = setupFixture(t, { ["GET " + route]: () => ok({ name: "else.example.com", enabled: false }) });
+  assert.equal((await mismatch.setup({ ...input, zone_id: "z1" })).status, 400);
+  assert.deepEqual(mismatch.writes, []);
+  const f = setupFixture(t);
+  f.sqlite.exec("CREATE TRIGGER fail BEFORE INSERT ON mailboxes BEGIN SELECT RAISE(ABORT, 'secret-placeholder'); END;");
+  const res = await f.setup();
+  const body = await res.json();
+  assert.equal(body.steps.registration.status, "failed");
+  assert.doesNotMatch(JSON.stringify(body), privateData);
+  assert.equal(f.sqlite.prepare("SELECT count(*) n FROM domains").get().n, 0);
+});
