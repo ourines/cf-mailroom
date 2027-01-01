@@ -213,8 +213,8 @@ export function ApiKeysSettings() {
   const close = () => setDialog(null);
 
   return (
-    <SettingsBlock id="api-keys-heading" title="API keys"
-      description="Send transactional email separately from your inbox."
+    <SettingsBlock id="api-keys-heading" title="Email API (Resend Compatible)"
+      description="Manage API keys for transactional email outside your inbox."
       action={<Button className="min-h-11" onClick={() => setDialog("create")}><Plus />New key</Button>}>
       <div className="space-y-4 text-sm [overflow-wrap:anywhere]">
         <SettingsPanel className="divide-y">

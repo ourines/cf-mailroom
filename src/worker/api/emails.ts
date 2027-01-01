@@ -99,8 +99,14 @@ emails.on("POST", ["/emails", "/api/v1/emails"],
       return failure(409, "concurrent_idempotent_requests", "A send with this Idempotency-Key is in progress.");
     }
 
-    if (!await claimDailySendBudget(c.env, `api_key:${key.id}`, key.daily_limit)) {
-      await DB.prepare("DELETE FROM api_email_logs WHERE id = ?").bind(id).run();
+    let budget = false;
+    try {
+      budget = await claimDailySendBudget(c.env, `api_key:${key.id}`, key.daily_limit);
+    } finally {
+      // Before contacting the provider, both a denial and an outage are safe to retry.
+      if (!budget) await DB.prepare("DELETE FROM api_email_logs WHERE id = ?").bind(id).run();
+    }
+    if (!budget) {
       return failure(429, "rate_limit_exceeded", "Daily send limit exceeded for this API key.");
     }
 
