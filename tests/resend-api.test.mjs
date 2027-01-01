@@ -289,6 +289,32 @@ test("daily budget is atomic and rate-limited attempts leave no reservation", as
   assert.equal(logs().length, 1);
 });
 
+test("a budget storage outage releases the reservation before any send", async t => {
+  const { create, send, db, logs, sent } = fixture(t);
+  const { key } = await create();
+  const headers = { "Idempotency-Key": "retry" };
+  db.exec("CREATE TRIGGER deny_budget BEFORE INSERT ON mcp_send_budget BEGIN SELECT RAISE(ABORT, 'offline'); END");
+  await expectError(await send(key, {}, headers), 500, "internal_server_error");
+  assert.equal(sent.length, 0);
+  assert.equal(logs().length, 0);
+  db.exec("DROP TRIGGER deny_budget");
+  assert.equal((await send(key, {}, headers)).status, 200);
+  assert.equal(sent.length, 1);
+});
+
+test("an unconfirmed provider acceptance cannot be resent after a log write failure", async t => {
+  const { create, send, db, admin, budget, sent } = fixture(t);
+  const { key } = await create();
+  const headers = { "Idempotency-Key": "uncertain" };
+  db.exec("CREATE TRIGGER deny_log BEFORE UPDATE ON api_email_logs BEGIN SELECT RAISE(ABORT, 'offline'); END");
+  await expectError(await send(key, {}, headers), 500, "internal_server_error");
+  db.exec("DROP TRIGGER deny_log");
+  await expectError(await send(key, {}, headers), 409, "concurrent_idempotent_requests");
+  assert.equal(sent.length, 1);
+  assert.equal(budget(), 1);
+  assert.deepEqual(await (await admin("GET", keys + "/logs")).json(), []);
+});
+
 test("provider failure logs a safe error, allows retry, and never touches the inbox", async t => {
   const { create, send, env, db, logs } = fixture(t);
   const { key } = await create();
