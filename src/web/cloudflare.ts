@@ -1,4 +1,4 @@
-import type { CloudflareZone } from "../shared/cloudflare.ts";
+import type { CloudflareZone, InboxSetupInput } from "../shared/cloudflare.ts";
 
 // The workspace polls other inbox data. Provider queries must only run on user action.
 export const cloudflareQueryOptions = {
@@ -18,6 +18,14 @@ export function splitInboxInput(raw: string, zones: readonly Pick<CloudflareZone
   return match
     ? { localPart, selected: match.id, custom: "" }
     : { localPart, selected: "custom", custom: domainPart };
+}
+
+export function confirmedReplacement(
+  current: InboxSetupInput, submitted: InboxSetupInput | undefined, confirmed: boolean,
+): InboxSetupInput | null {
+  if (!confirmed || !submitted || current.zone_id !== submitted.zone_id ||
+      current.domain !== submitted.domain || current.local_part !== submitted.local_part) return null;
+  return { ...current, replace_existing_rule: true };
 }
 
 export function oauthFeedback(params: URLSearchParams) {
