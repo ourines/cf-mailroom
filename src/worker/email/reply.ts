@@ -2,13 +2,13 @@ import type { ReplyAttemptResult } from "../../shared/types";
 import {
   attachmentFingerprint,
   normalizeAttachments,
-  parseStagedAttachments,
+  parseStagedMessage,
   recordAttachmentStatements,
   sendableAttachments,
+  serializeStagedMessage,
   stageAttachments,
   type NormalizedAttachment,
   type OutboundAttachmentInput,
-  type StagedAttachment,
 } from "./attachments.ts";
 import { sendEmail, type SendEmailEnv } from "./send.ts";
 import { claimDailySendBudget } from "./send-budget.ts";
@@ -68,11 +68,17 @@ export async function sendReplyAttempt(
   }
 
   const thread = await env.DB.prepare(
-    `SELECT t.id, t.mailbox_id, t.subject, m.address AS mailbox_address
+    `SELECT t.id, t.mailbox_id, t.subject, m.address AS mailbox_address, m.display_name
      FROM threads t JOIN mailboxes m ON m.id = t.mailbox_id WHERE t.id = ?`,
   )
     .bind(intent.threadId)
-    .first<{ id: number; mailbox_id: number; subject: string; mailbox_address: string }>();
+    .first<{
+      id: number;
+      mailbox_id: number;
+      subject: string;
+      mailbox_address: string;
+      display_name: string | null;
+    }>();
   if (!thread) throw new ReplyIntentError("Conversation not found", 404);
 
   const lastInbound = await env.DB.prepare(
@@ -126,9 +132,9 @@ export async function sendReplyAttempt(
     );
   }
 
-  let staged: StagedAttachment[] = existing
-    ? parseStagedAttachments(existing.attachments)
-    : [];
+  const snapshot = existing && parseStagedMessage(existing.attachments);
+  const fromName = snapshot ? snapshot.fromName : thread.display_name?.trim() || null;
+  let staged = snapshot?.attachments ?? [];
 
   if (!existing) {
     try {
@@ -151,7 +157,7 @@ export async function sendReplyAttempt(
           intent.draftId ?? null,
           intent.text.trim(),
           JSON.stringify(recipients),
-          JSON.stringify(staged),
+          serializeStagedMessage(staged, fromName),
           intent.sentBy ?? (intent.draftId ? "agent" : "human"),
           intent.actorId ?? null,
           intent.oauthClientId ?? null,
@@ -205,7 +211,7 @@ export async function sendReplyAttempt(
   if (!messageId) {
     try {
       ({ messageId } = await sendEmail(env, {
-        from: { address: thread.mailbox_address },
+        from: { address: thread.mailbox_address, name: fromName ?? undefined },
         to: recipients,
         subject,
         text: intent.text.trim(),
@@ -271,7 +277,7 @@ export async function sendReplyAttempt(
       JSON.stringify(references),
       intent.sentBy ?? (intent.draftId ? "agent" : "human"),
       thread.mailbox_address,
-      null,
+      fromName,
       JSON.stringify(recipients),
       subject,
       intent.text.trim(),
@@ -322,7 +328,7 @@ function existingResult(
     existing.thread_id !== intent.threadId ||
     existing.text_body !== intent.text.trim() ||
     existing.draft_id !== (intent.draftId ?? null) ||
-    attachmentFingerprint(parseStagedAttachments(existing.attachments)) !==
+    attachmentFingerprint(parseStagedMessage(existing.attachments).attachments) !==
       attachmentFingerprint(attachments) ||
     (intent.inboundMessageId !== undefined &&
       existing.inbound_message_id !== intent.inboundMessageId) ||

@@ -238,11 +238,23 @@ api.post("/mailboxes", async (c) => {
 
 api.patch("/mailboxes/:id", async (c) => {
   const body = await c.req.json<{
+    display_name?: unknown;
     agent_mode?: "off" | "draft" | "auto";
     agent_instructions?: string;
-  }>();
+  }>().catch(() => null);
+  if (!body) return c.json({ error: "Invalid mailbox settings" }, 400);
   const fields: string[] = [];
   const values: unknown[] = [];
+  if (body.display_name !== undefined) {
+    const value = body.display_name;
+    if (value !== null && (typeof value !== "string" || /[\p{Cc}\u2028\u2029]/u.test(value))) {
+      return c.json({ error: "Invalid sender name" }, 400);
+    }
+    const name = value?.trim() ?? "";
+    if (name.length > 80) return c.json({ error: "Sender name exceeds 80 characters" }, 400);
+    fields.push("display_name = ?");
+    values.push(name || null);
+  }
   if (body.agent_mode !== undefined) {
     if (!["off", "draft", "auto"].includes(body.agent_mode)) {
       return c.json({ error: "invalid agent_mode" }, 400);
@@ -255,9 +267,10 @@ api.patch("/mailboxes/:id", async (c) => {
     values.push(body.agent_instructions || null);
   }
   if (fields.length === 0) return c.json({ error: "no fields to update" }, 400);
-  await c.env.DB.prepare(`UPDATE mailboxes SET ${fields.join(", ")} WHERE id = ?`)
+  const result = await c.env.DB.prepare(`UPDATE mailboxes SET ${fields.join(", ")} WHERE id = ?`)
     .bind(...values, c.req.param("id"))
     .run();
+  if (!result.meta.changes) return c.json({ error: "Inbox not found" }, 404);
   return c.json({ ok: true });
 });
 
