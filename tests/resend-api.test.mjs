@@ -226,6 +226,39 @@ test("HTML, reply aliases, attachments and metadata stay isolated from support m
   }
 });
 
+test("unsupported delivery fields fail explicitly before sending, reserving or charging quota", async t => {
+  const { create, send, sent, budget, logs } = fixture(t);
+  const { key } = await create();
+  const cases = [
+    ["cc", "copy@example.net"],
+    ["bcc", ["hidden@example.net"]],
+    ["scheduled_at", "2030-01-01T00:00:00Z"],
+    ["scheduledAt", "2030-01-01T00:00:00Z"],
+    ["template", { id: "receipt" }],
+    ["cc", []],
+    ["bcc", ""],
+    ["scheduledAt", false],
+    ["scheduled_at", 0],
+  ];
+  for (const path of ["/emails", "/api/v1/emails"]) {
+    for (const [field, value] of cases) {
+      const response = await send(key, { [field]: value }, { "Idempotency-Key": "unsupported" }, path);
+      await expectError(response, 422, "validation_error", `The ${field} field is not supported yet.`);
+    }
+  }
+  assert.equal(sent.length, 0);
+  assert.equal(budget(), 0);
+  assert.deepEqual(logs(), []);
+});
+
+test("omitted and null unsupported delivery fields allow a normal send", async t => {
+  const { create, send, sent } = fixture(t);
+  const { key } = await create();
+  const response = await send(key, { cc: null, bcc: null, scheduled_at: null, scheduledAt: null, template: null });
+  assert.equal(response.status, 200);
+  assert.equal(sent.length, 1);
+});
+
 test("invalid messages and attachment count, per-file and aggregate overflow never charge budget", async t => {
   const { create, send, request, sent, budget } = fixture(t);
   const { key } = await create();
