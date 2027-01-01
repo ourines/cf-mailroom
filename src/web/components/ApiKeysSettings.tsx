@@ -54,7 +54,8 @@ function CreateKeyDialog({ close }: { close: () => void }) {
   return (
     <Dialog open onOpenChange={open => { if (!open && !create.isPending) close(); }}>
       <DialogContent showCloseButton={false} className="max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto sm:max-w-md"
-        onInteractOutside={event => { if (secret) event.preventDefault(); }}>
+        onInteractOutside={event => { if (secret) event.preventDefault(); }}
+        onEscapeKeyDown={event => { if (secret) event.preventDefault(); }}>
         {secret ? (
           <>
             <DialogHeader>

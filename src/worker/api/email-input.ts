@@ -40,7 +40,17 @@ function decode(content: string) {
   return bytes;
 }
 
+const unsupportedFields = ["cc", "bcc", "scheduled_at", "scheduledAt", "template"];
+
 export function parseEmail(input: unknown): OutgoingEmail | string {
+  // Check the original payload before the schema strips unknown fields.
+  if (input && typeof input === "object") {
+    for (const field of unsupportedFields) {
+      if (Object.hasOwn(input, field) && Reflect.get(input, field) != null) {
+        return `The ${field} field is not supported yet.`;
+      }
+    }
+  }
   const parsed = message.safeParse(input);
   if (!parsed.success) {
     const field = parsed.error.issues[0]?.path[0];
