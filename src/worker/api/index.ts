@@ -7,20 +7,20 @@ import {
   DraftRevisionError,
   MAX_REVISION_INSTRUCTION_CHARS,
   reviseDraft,
-} from "../agent/draft";
-import { enqueueDraftRun } from "../agent/runs";
-import { parseAiModel } from "../../shared/ai-model";
+} from "../agent/draft.ts";
+import { enqueueDraftRun } from "../agent/runs.ts";
+import { parseAiModel } from "../../shared/ai-model.ts";
 import {
   AttachmentInputError,
   type OutboundAttachmentInput,
-} from "../email/attachments";
-import { ReplyIntentError, sendReplyAttempt } from "../email/reply";
+} from "../email/attachments.ts";
+import { ReplyIntentError, sendReplyAttempt } from "../email/reply.ts";
 import {
   deleteInbox,
   InboxDeletionError,
   purgeInboxObjects,
-} from "../inbox/delete";
-import { validatePushSubscription } from "../notifications/push";
+} from "../inbox/delete.ts";
+import { validatePushSubscription } from "../notifications/push.ts";
 import type {
   Attachment,
   BrowserPushSubscription,

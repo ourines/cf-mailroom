@@ -3,8 +3,8 @@ import test from "node:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
-import { composeApi } from "../src/worker/api/compose.ts";
-import { requireSameOrigin } from "../src/worker/api/csrf.ts";
+import { api } from "../src/worker/api/index.ts";
+import { sendReplyAttempt } from "../src/worker/email/reply.ts";
 import { sendNewEmailAttempt } from "../src/worker/email/compose.ts";
 
 function fixture(t, { fail = false } = {}) {
@@ -37,10 +37,15 @@ function fixture(t, { fail = false } = {}) {
     EMAIL: { async send(message) { sent.push(message); if (fail) throw new Error("Provider unavailable"); return { messageId: `message-${sent.length}@example.com` }; } },
   };
   const app = new Hono();
-  app.use("/api/*", requireSameOrigin);
-  app.route("/api/compose", composeApi);
+  app.route("/api", api);
+  const patch = (body, id = 1) => app.request(`https://mailroom.example/api/mailboxes/${id}`, {
+    method: "PATCH",
+    headers: { Origin: "https://mailroom.example", "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }, env);
+  const mailboxes = async () => (await app.request("/api/mailboxes", {}, env)).json();
   const post = (form, origin = "https://mailroom.example") => app.request("https://mailroom.example/api/compose", { method: "POST", headers: { Origin: origin }, body: form }, env);
-  return { db, sent, objects, env, post };
+  return { db, sent, objects, env, post, patch, mailboxes };
 }
 
 function message(overrides = {}, files = []) {
@@ -48,6 +53,97 @@ function message(overrides = {}, files = []) {
   for (const [key, value] of Object.entries({ mailbox_id: "1", to: "person@example.com", subject: "A new conversation", text: "Hello from a human", attempt_id: crypto.randomUUID(), ...overrides })) form.set(key, value);
   for (const file of files) form.append("attachments", file);
   return form;
+}
+
+test("PATCH stores a trimmed sender name per inbox and preserves independent agent settings", async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.patch({ display_name: "  Support 团队  ", agent_mode: "draft" })).status, 200);
+  assert.equal((await f.patch({ agent_instructions: "Be brief" })).status, 200);
+  const inboxes = await f.mailboxes();
+  assert.equal(inboxes.find((m) => m.id === 1).display_name, "Support 团队");
+  assert.equal(inboxes.find((m) => m.id === 2).display_name, null);
+
+  for (const empty of ["", "   ", null]) {
+    const name = "x".repeat(80);
+    assert.equal((await f.patch({ display_name: name })).status, 200);
+    assert.equal(f.db.prepare("SELECT display_name FROM mailboxes WHERE id = 1").get().display_name, name);
+    assert.equal((await f.patch({ display_name: empty })).status, 200);
+    const row = f.db.prepare("SELECT * FROM mailboxes WHERE id = 1").get();
+    assert.equal(row.display_name, null);
+    assert.equal(row.agent_mode, "draft");
+    assert.equal(row.agent_instructions, "Be brief");
+  }
+  assert.equal((await f.patch({ display_name: "Support" }, 99)).status, 404);
+});
+
+test("PATCH rejects invalid names before trimming or changing any setting", async (t) => {
+  const f = fixture(t);
+  for (const value of [
+    0, true, [], {}, "x".repeat(81), "\rSupport", "Support\n", "a\r\nBcc: b@example.com",
+    "a\tb", "a\0b", "a\x1fb", "a\x7fb", "a\x85b", "a\u2028b", "a\u2029b",
+  ]) {
+    const response = await f.patch({ display_name: value, agent_mode: "auto" });
+    assert.equal(response.status, 400, JSON.stringify(value));
+  }
+  const row = f.db.prepare("SELECT * FROM mailboxes WHERE id = 1").get();
+  assert.equal(row.display_name, null);
+  assert.equal(row.agent_mode, "off");
+});
+
+test("a new message and its replies use the current sender name and respect clears", async (t) => {
+  const f = fixture(t);
+  const email = "support@example.com";
+  const name = "Support";
+  await f.patch({ display_name: name });
+  const response = await f.post(message());
+  const { conversation_id: threadId } = await response.json();
+  f.db.prepare(`INSERT INTO messages (thread_id, message_id, direction, from_address)
+    VALUES (?, '<reply@example.com>', 'inbound', 'person@example.com')`).run(threadId);
+  await sendReplyAttempt(f.env, { threadId, attemptId: "named", text: "First" });
+  await f.patch({ display_name: null });
+  await sendReplyAttempt(f.env, { threadId, attemptId: "bare", text: "Second" });
+  await f.post(message());
+  assert.deepEqual(f.sent.map((m) => m.from), [{ email, name }, { email, name }, email, email]);
+  const rows = f.db.prepare("SELECT from_name FROM messages WHERE direction = 'outbound' ORDER BY id").all();
+  assert.deepEqual(rows.map((m) => m.from_name), [name, name, null, null]);
+});
+
+for (const kind of ["compose", "reply"]) {
+  for (const name of ["Support 团队", null]) {
+    test(`${kind} sends and records ${name ?? "a bare address"} even after a failed message insert and rename`, async (t) => {
+      const { db, sent, env } = fixture(t);
+      db.prepare("UPDATE mailboxes SET display_name = ? WHERE id = 1").run(name);
+      db.exec(`
+        INSERT INTO threads (id, mailbox_id, subject, last_message_at) VALUES (1, 1, 'Hello', CURRENT_TIMESTAMP);
+        INSERT INTO messages (thread_id, message_id, direction, from_address)
+        VALUES (1, '<inbound@example.com>', 'inbound', 'person@example.com');
+        CREATE TRIGGER fail_record BEFORE INSERT ON messages
+        BEGIN SELECT RAISE(ABORT, 'record interrupted'); END;
+      `);
+      const intent = {
+        attemptId: "stable-id",
+        text: "Hello",
+        attachments: [{ filename: "a.txt", contentType: "text/plain", content: "a" }],
+      };
+      const send = () => kind === "compose"
+        ? sendNewEmailAttempt(env, { ...intent, mailboxId: 1, to: ["person@example.com"], subject: "Hello" })
+        : sendReplyAttempt(env, { ...intent, threadId: 1 });
+      await assert.rejects(send(), /record interrupted/);
+      const address = "support@example.com";
+      assert.deepEqual(sent[0].from, name ? { email: address, name } : address);
+
+      db.exec("DROP TRIGGER fail_record; UPDATE mailboxes SET display_name = 'Changed' WHERE id = 1");
+      const result = await send();
+      assert.equal(result.status, "sent");
+      assert.deepEqual(await send(), result);
+      assert.equal(sent.length, 1);
+      const rows = db.prepare("SELECT from_name, from_address FROM messages WHERE direction = 'outbound'").all();
+      assert.equal(rows.length, 1);
+      assert.equal(rows[0].from_address, address);
+      assert.equal(rows[0].from_name, name);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM attachments").get().n, 1);
+    });
+  }
 }
 
 test("Web compose sends as a human, persists a new conversation and attachments, and deduplicates retries", async (t) => {
