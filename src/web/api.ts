@@ -14,6 +14,10 @@ import type {
   ThreadDetail,
 } from "../shared/types";
 
+import type {
+  CloudflareStatus, CloudflareZone, InboxSetupInput, InboxSetupResult, InboxSetupSteps,
+} from "../shared/cloudflare";
+
 export interface AccessHint {
   team_domain: string;
   aud: string;
@@ -25,6 +29,8 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code?: string,
     readonly hint?: AccessHint,
+    readonly steps?: InboxSetupSteps,
+    readonly reconnectRequired = false,
   ) {
     super(message);
   }
@@ -43,14 +49,17 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`/api${path}`, init);
   if (!res.ok) {
     let message = `Request failed (${res.status})`;
-    let body: { error?: string; code?: string; hint?: AccessHint } = {};
+    let body: {
+      error?: string; code?: string; hint?: AccessHint;
+      steps?: InboxSetupSteps; reconnect_required?: boolean;
+    } = {};
     try {
       body = await res.json();
       if (body.error) message = body.error;
     } catch {
       // Keep the status-based fallback for non-JSON responses.
     }
-    throw new ApiError(message, res.status, body.code, body.hint);
+    throw new ApiError(message, res.status, body.code, body.hint, body.steps, body.reconnect_required);
   }
   return res.json() as Promise<T>;
 }
@@ -105,6 +114,20 @@ export const enableBrowserNotifications = (subscription: BrowserPushSubscription
 
 export const disableBrowserNotifications = () =>
   request<{ ok: true }>("/settings/browser-notifications", { method: "DELETE" });
+
+export const fetchCloudflareStatus = () => request<CloudflareStatus>("/cloudflare/status");
+
+export const fetchCloudflareZones = () => request<{ zones: CloudflareZone[] }>("/cloudflare/zones");
+
+export const disconnectCloudflare = () =>
+  request<{ ok: true }>("/cloudflare/disconnect", { method: "POST" });
+
+export const setupCloudflareInbox = (input: InboxSetupInput) =>
+  request<InboxSetupResult>("/cloudflare/setup-inbox", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
 
 export const fetchDomains = () => request<Domain[]>("/domains");
 

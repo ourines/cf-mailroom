@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useLocation } from "react-router";
+import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Label, Mailbox, Playbook } from "../../shared/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -38,6 +39,9 @@ import {
   updateMailbox,
   updatePlaybook,
 } from "../api";
+import { CLOUDFLARE_EMAIL_SENDING_URL } from "../cloudflare-dashboard";
+import { CloudflareConnection, useCloudflareConnection } from "./CloudflareConnection";
+import { CloudflareInbox, setupKey } from "./CloudflareInbox";
 import {
   ExternalLinkIcon,
   PencilIcon,
@@ -76,8 +80,6 @@ interface InboxSetupState {
 
 const CLOUDFLARE_EMAIL_ROUTING_URL =
   "https://dash.cloudflare.com/?to=%2F%3Aaccount%2Femail-service%2Frouting";
-const CLOUDFLARE_EMAIL_SENDING_URL =
-  "https://dash.cloudflare.com/?to=%2F%3Aaccount%2Femail-service%2Fsending";
 
 const EMPTY_PLAYBOOK: PlaybookEditorState = {
   name: "",
@@ -106,7 +108,14 @@ export function AgentSettings(props: {
   const [deleteConfirmation, setDeleteConfirmation] = useState<number | null>(null);
   const [labelEditor, setLabelEditor] = useState<LabelEditorState | null>(null);
   const [labelDeleteConfirmation, setLabelDeleteConfirmation] = useState<number | null>(null);
-  const [mailboxEditorOpen, setMailboxEditorOpen] = useState(false);
+  const location = useLocation();
+  const [mailboxEditorOpen, setMailboxEditorOpen] = useState(
+    () => new URLSearchParams(location.search).has("cf_oauth"),
+  );
+  const connection = useCloudflareConnection(mailboxEditorOpen);
+  const account = connection.status.data;
+  const [manualSetup, setManualSetup] = useState(false);
+  const autoPending = useIsMutating({ mutationKey: setupKey }) > 0;
   const [mailboxAddress, setMailboxAddress] = useState("");
   const [mailboxValidationError, setMailboxValidationError] = useState<string | null>(null);
   const [inboxSetup, setInboxSetup] = useState<InboxSetupState | null>(null);
@@ -293,6 +302,8 @@ export function AgentSettings(props: {
   };
 
   const openMailboxEditor = () => {
+    setManualSetup(false);
+    connection.clearFeedback();
     addMailbox.reset();
     configureAndAddMailbox.reset();
     setMailboxAddress("");
@@ -323,6 +334,8 @@ export function AgentSettings(props: {
     setInboxSetup(parsed);
   };
 
+  const setupBusy = autoPending || addMailbox.isPending || configureAndAddMailbox.isPending;
+  const showManual = manualSetup || connection.status.isError || account?.configured === false;
   const setupStepsRemaining = Number(!routingConfirmed) + Number(!sendingConfirmed);
 
   const activePlaybookCount = playbooks.data?.filter((item) => item.enabled).length ?? 0;
@@ -592,7 +605,7 @@ export function AgentSettings(props: {
       <Dialog
         open={mailboxEditorOpen}
         onOpenChange={(open) => {
-          if (addMailbox.isPending || configureAndAddMailbox.isPending) return;
+          if (setupBusy) return;
           setMailboxEditorOpen(open);
           if (!open) {
             addMailbox.reset();
@@ -605,10 +618,34 @@ export function AgentSettings(props: {
         }}
       >
         <DialogContent
-          showCloseButton={!addMailbox.isPending && !configureAndAddMailbox.isPending}
-          className={`max-h-[calc(100dvh-2rem)] overflow-y-auto ${inboxSetup ? "sm:max-w-[40rem]" : "sm:max-w-md"}`}
+          showCloseButton={!setupBusy}
+          className={`max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto [&_[data-slot=dialog-close]]:size-11 [&_[data-slot=dialog-close]]:focus-visible:ring-inset [&_[data-slot=dialog-close]]:top-1 [&_[data-slot=dialog-close]]:right-1 ${inboxSetup ? "sm:max-w-[40rem]" : "sm:max-w-md"}`}
         >
-          <form
+          <DialogHeader className="min-h-6 justify-center">
+            <DialogTitle>{inboxSetup ? "Set up inbox" : "Add inbox"}</DialogTitle>
+            <DialogDescription className="sr-only">Configure routing and sending for an email address.</DialogDescription>
+          </DialogHeader>
+          <CloudflareConnection connection={connection} busy={setupBusy} />
+          {!showManual && account?.connected && (
+            <CloudflareInbox
+              worker={account.worker_name}
+              onExpired={connection.setExpired}
+              disabled={connection.disconnect.isPending}
+              onManual={() => setManualSetup(true)}
+              onDone={(id) => {
+                setMailboxEditorOpen(false);
+                props.onSelectMailbox(id);
+              }}
+            />
+          )}
+          {!showManual && account?.configured && !account.connected && (
+            <DialogFooter>
+              <Button type="button" variant="outline" className="min-h-11" onClick={() => setManualSetup(true)}>
+                Set up manually
+              </Button>
+            </DialogFooter>
+          )}
+          {showManual && <form
             onSubmit={(event) => {
               event.preventDefault();
               if (inboxSetup) {
@@ -617,9 +654,12 @@ export function AgentSettings(props: {
               else prepareInbox();
             }}
           >
-            <DialogHeader>
-              <DialogTitle>{inboxSetup ? "Set up inbox" : "Add inbox"}</DialogTitle>
-            </DialogHeader>
+            {account?.connected && (
+              <Button type="button" className="min-h-11" variant="outline" disabled={setupBusy}
+                onClick={() => { setManualSetup(false); setInboxSetup(null); }}>
+                Use automatic setup
+              </Button>
+            )}
 
             {!inboxSetup ? (
               <div className="py-5">
@@ -797,7 +837,7 @@ export function AgentSettings(props: {
                 </Button>
               </div>
             </DialogFooter>
-          </form>
+          </form>}
         </DialogContent>
       </Dialog>
 

@@ -18,6 +18,7 @@ import {
   unsubscribeCurrentBrowser,
 } from "../push-notifications";
 import { BellIcon } from "./Icons";
+import { CloudflareSettings } from "./CloudflareConnection";
 import { McpSettings } from "./McpSettings";
 import {
   SettingsBlock,
@@ -91,6 +92,8 @@ export function GeneralSettings(props: {
       />
 
       <SettingsPage>
+        <CloudflareSettings />
+
         <SettingsBlock id="notification-settings-heading" title="Notifications">
           <SettingsPanel>
             <div className="flex items-start gap-4 px-4 py-4 sm:px-5">
