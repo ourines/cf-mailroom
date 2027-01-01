@@ -124,6 +124,11 @@ export async function connectedClient(env: Env, fetcher: typeof fetch) {
       grant_type: "refresh_token", refresh_token: connection.refresh_token,
     }, connection).catch(() => null);
     if (!refreshed) return null;
+    // A user may disconnect or authorize a different account during the exchange.
+    const current = await readConnection(env);
+    if (current?.access_token !== connection.access_token || current.refresh_token !== connection.refresh_token) {
+      return null;
+    }
     await env.OAUTH_KV.put(connectionKey, JSON.stringify(refreshed));
     connection = refreshed;
   }

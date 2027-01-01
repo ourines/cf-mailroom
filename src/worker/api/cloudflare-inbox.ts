@@ -5,7 +5,7 @@ import { type CloudflareClient, ProviderError } from "./cloudflare-client.ts";
 
 interface Zone { id: string; name: string; status?: string }
 interface Routing { name?: string; enabled: boolean; status?: string }
-interface Sender { id: string; name: string; enabled: boolean }
+interface Sender { id?: string; tag?: string; name: string; enabled: boolean }
 interface Rule {
   enabled: boolean;
   matchers: { type: string; field?: string; value?: string }[];
@@ -65,7 +65,7 @@ export async function listZones(request: CloudflareClient) {
         routing_enabled: routing?.result.enabled ?? "unknown",
         routing_status: routing?.result.status ?? "unknown",
         sending_enabled: sender === null ? "unknown" : sender?.enabled ?? false,
-        sending_subdomain_id: sender?.id ?? null,
+        sending_subdomain_id: sender?.id ?? sender?.tag ?? null,
       };
     }
   }
@@ -105,18 +105,21 @@ async function ensureSending(
 ): Promise<InboxSetupSteps["sending"]> {
   try {
     const sender = await findSender(request, path, domain) ?? (await request<Sender>(path, { name: domain })).result;
-    if (!validId(sender.id)) throw new ProviderError(502);
-    const dns = path + "/" + sender.id + "/dns";
-    const { result } = await request<{ status: string }>(dns + "/status");
+    const senderId = sender.id ?? sender.tag;
+    if (!validId(senderId)) throw new ProviderError(502);
+    const dns = path + "/" + senderId + "/dns";
+    const current = await request<{ status: string }>(dns + "/status");
+    const { result } = current.result.status === "ready"
+      ? current
+      : await request<{ status?: string }>(dns, null);
     if (!sender.enabled) {
       return { status: "manual_action_required", detail: "Enable this domain in Cloudflare Email Sending." };
     }
     if (result.status === "ready") {
       return { status: "ready", detail: "Sending is enabled and DNS is verified." };
     }
-    const fix = await request<{ status?: string }>(dns, null);
-    if (fix.result.status === "ready") {
-      return { status: "ready", detail: "Sending DNS records are configured." };
+    if (result.status === "misconfigured") {
+      return { status: "manual_action_required", detail: "Resolve conflicting DNS records in Cloudflare Email Sending." };
     }
     return { status: "enabled_pending_dns", detail: "DNS changes are pending. Wait for verification before sending." };
   } catch (error) {
@@ -128,7 +131,8 @@ async function ensureSending(
 }
 
 async function register(db: D1Database, domain: string, address: string) {
-  const [, , domains, mailboxes] = await db.batch([
+  type Row = Domain | (Omit<Mailbox, "has_received"> & { has_received: number });
+  const [, , domains, mailboxes] = await db.batch<Row>([
     db.prepare(
       `INSERT INTO domains (name, status, activated_at) VALUES (?, 'active', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
        ON CONFLICT(name) DO UPDATE SET status = 'active',
@@ -151,8 +155,11 @@ async function register(db: D1Database, domain: string, address: string) {
        FROM mailboxes m WHERE m.address = ?`,
     ).bind(address),
   ]);
-  const mailbox = mailboxes.results[0] as unknown as Mailbox;
-  return { domain: domains.results[0] as unknown as Domain, mailbox: { ...mailbox, has_received: Boolean(mailbox.has_received) } };
+  const mailbox = mailboxes.results[0] as Omit<Mailbox, "has_received"> & { has_received: number };
+  return {
+    domain: domains.results[0] as Domain,
+    mailbox: { ...mailbox, has_received: mailbox.has_received === 1 },
+  };
 }
 
 export async function setupInbox(
@@ -183,7 +190,7 @@ export async function setupInbox(
       steps.routing = { status: "already_enabled", detail: "Incoming mail is already enabled." };
     } else {
       const enabled = await request<Routing>(path + "/routing/dns", { name: domain });
-      if (enabled.result.enabled === false) throw new ProviderError(502);
+      if (enabled.result.enabled !== true) throw new ProviderError(502);
       steps.routing = { status: "enabled", detail: "Added the required mail DNS records." };
     }
     stage = "rule";

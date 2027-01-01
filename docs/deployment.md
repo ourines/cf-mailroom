@@ -115,6 +115,34 @@ Do not deploy `wrangler.dev.jsonc` or expose the local dev server publicly.
 
 ## 3. Connect your email domain
 
+### Automatic setup (optional)
+
+Register a Cloudflare OAuth client with the exact callback URL
+`https://<app-host>/api/cloudflare/oauth/callback`. Keep this path behind Access.
+Allow the following scopes.
+
+```text
+offline_access user-details.read zone.read zone-settings.read zone-settings.write email-routing-rule.read email-routing-rule.write email-sending.read email-sending.write
+```
+
+Set `CLOUDFLARE_OAUTH_CLIENT_ID` and `CLOUDFLARE_OAUTH_CLIENT_SECRET` as
+Worker secrets. If the deployed Worker has a different name, set
+`CLOUDFLARE_WORKER_NAME` to that name (default `mailroom`). Without both
+credentials the app uses manual setup.
+
+Only connect an account if everyone admitted by Access should be able to
+configure inboxes with it. The workspace shares one connection in `OAUTH_KV`.
+Choose **Settings → General → Connect Cloudflare**, then **Inboxes → Add inbox**.
+Check existing mail hosting before continuing. Automatic setup can enable Email
+Routing and add DNS records. It creates a rule for the exact address and leaves
+other rules in place. Resolve any address conflict before retrying. If sending
+is pending, check Email Sending in Cloudflare before sending a reply.
+
+**Disconnect** removes the saved authorization and attempts to revoke it.
+Existing DNS records, routing rules and registered inboxes stay in place.
+
+### Manual setup
+
 1. Enable **Email Routing** for the receiving domain and install the DNS records
    Cloudflare requests. Check existing mail hosting before changing MX records.
    Do not point a routing rule at the Worker yet.
