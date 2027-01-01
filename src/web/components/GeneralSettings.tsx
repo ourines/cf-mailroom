@@ -19,6 +19,7 @@ import {
 } from "../push-notifications";
 import { BellIcon } from "./Icons";
 import { CloudflareSettings } from "./CloudflareConnection";
+import { ApiKeysSettings } from "./ApiKeysSettings";
 import { McpSettings } from "./McpSettings";
 import {
   SettingsBlock,
@@ -153,6 +154,8 @@ export function GeneralSettings(props: {
         <AiModelSettings saved={settings.data?.ai_model} />
 
         <McpSettings />
+
+        <ApiKeysSettings />
       </SettingsPage>
     </div>
   );
