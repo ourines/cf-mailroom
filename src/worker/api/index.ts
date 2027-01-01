@@ -1,5 +1,7 @@
 import { Hono } from "hono";
 import { requireSameOrigin } from "./csrf.ts";
+import { createCloudflareApi } from "./cloudflare.ts";
+import { isDomainName, isLocalPart } from "../../shared/inbox-address.ts";
 import { composeApi } from "./compose.ts";
 import {
   DraftRevisionError,
@@ -36,6 +38,7 @@ import type {
 export const api = new Hono<{ Bindings: Env }>();
 api.use("*", requireSameOrigin);
 api.route("/compose", composeApi);
+api.route("/cloudflare", createCloudflareApi());
 
 api.get("/settings/general", async (c) => {
   const [settings, subscriptions] = await Promise.all([
@@ -962,27 +965,6 @@ function validatePlaybook(body: PlaybookInput): string | null {
 
 function normalizeDomain(value: string): string {
   return value.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\.$/, "");
-}
-
-function isDomainName(name: string): boolean {
-  if (name.length < 3 || name.length > 253 || !name.includes(".")) return false;
-  return name.split(".").every(
-    (label) =>
-      label.length > 0 &&
-      label.length <= 63 &&
-      /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
-  );
-}
-
-function isLocalPart(value: string): boolean {
-  return (
-    value.length > 0 &&
-    value.length <= 64 &&
-    !value.startsWith(".") &&
-    !value.endsWith(".") &&
-    !value.includes("..") &&
-    /^[a-z0-9._+-]+$/.test(value)
-  );
 }
 
 function parsePositiveId(value: string): number | null {
