@@ -94,6 +94,14 @@ test("the inbox domain picker stays inline and contains mobile scrolling", () =>
   assert.match(settings, /<DialogContent[^>]*max-h-\[85dvh\] overflow-y-auto overscroll-contain[^>]*>[^]*?<CloudflareInbox/);
 });
 
+test("editing a prefix, picking a zone or editing a custom domain clears replacement consent and results", () => {
+  const inbox = readFileSync("src/web/components/CloudflareInbox.tsx", "utf8");
+  assert.match(inbox, /function resetSetup\(\) \{[^}]*setConfirmReplace\(false\)[^}]*setup\.reset\(\)/);
+  assert.match(inbox, /function changePrefix\([^)]*\) \{\s*resetSetup\(\)/);
+  assert.match(inbox, /setSelected\(id\);[^}]*resetSetup\(\)/);
+  assert.match(inbox, /setCustom\(event\.target\.value\);[^}]*resetSetup\(\)/);
+});
+
 const production = {
   main: "src/worker/index.ts",
   preview_urls: false,
