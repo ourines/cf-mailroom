@@ -15,4 +15,5 @@ export function workerDashboardUrl(tab: "access" | "settings"): string {
     : dashboard("workers-and-pages");
 }
 
+export const CLOUDFLARE_EMAIL_SENDING_URL = dashboard("email-service/sending");
 export const ACCESS_APPLICATIONS_URL = dashboard("one/access-controls/apps");
