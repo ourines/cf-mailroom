@@ -8,7 +8,7 @@
     "build": "vite build",
     "check": "tsc -b",
     "test": "node --test --experimental-strip-types tests/*.test.mjs",
-    "deploy": "npm run build && npm run db:migrate && node scripts/deploy.mjs",
+    "deploy": "npm run build && node scripts/deploy.mjs",
     "db:migrate:local": "wrangler d1 migrations apply DB --local --config wrangler.dev.jsonc",
     "db:migrate": "wrangler d1 migrations apply DB --remote --config wrangler.jsonc",
     "db:seed:local": "wrangler d1 execute DB --local --config wrangler.dev.jsonc --file=./scripts/seed.sql",
@@ -21,7 +21,7 @@
   "cloudflare": {
     "bindings": {
       "DB": {
-        "description": "Stores inboxes, conversations, messages and settings. Choose a new database for this instance; migrations run automatically during deployment."
+        "description": "Stores inboxes, conversations, messages and settings. Choose a new database for this instance. Apply pending migrations separately with `npm run db:migrate`."
       },
       "RAW": {
         "description": "Private storage for original emails and attachments. Requires R2 to be enabled on your Cloudflare account."

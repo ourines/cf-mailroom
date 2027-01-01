@@ -3,9 +3,10 @@ import { generateKeyPairSync } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
+import { experimental_readRawConfig, unstable_readConfig } from "wrangler";
 
 const publicKeyName = "VAPID_PUBLIC_KEY";
 const privateKeyName = "VAPID_PRIVATE_JWK";
@@ -52,9 +53,28 @@ function validateSubject(value) {
   throw new Error("VAPID_SUBJECT must be a mailto: contact address or an HTTPS contact URL.");
 }
 
+function assertProductionDeployConfig({ configPath, main, preview_urls }) {
+  // win32.basename recognizes both slash styles on every platform.
+  if (
+    win32.basename(configPath ?? "").toLowerCase().startsWith("wrangler.dev.") ||
+    win32.basename(main ?? "").toLowerCase() === "dev.ts" ||
+    preview_urls === true
+  ) {
+    throw new Error("Production deployments must use wrangler.jsonc with src/worker/index.ts and preview_urls disabled.");
+  }
+}
+
 /** Inspect names only: existing private keys never leave Cloudflare. */
 export async function deployWithVapid({ config, run = runWrangler, env = process.env, log = console.log }) {
+  assertProductionDeployConfig(config);
   if (!config.name || !config.configPath) throw new Error("A named Worker and a Wrangler config are required.");
+  if (config.userConfigPath && config.userConfigPath !== config.configPath) {
+    // Vite bundles both entries as index.js. Only the raw output retains
+    // the original configPath, and the source config retains the TS entry.
+    const { rawConfig } = experimental_readRawConfig({ config: config.configPath });
+    assertProductionDeployConfig(rawConfig);
+    assertProductionDeployConfig(unstable_readConfig({ config: config.userConfigPath }));
+  }
   const configArgs = ["--config", config.configPath];
   const result = run(["secret", "list", ...configArgs, "--format", "json"]);
   // Wrangler 4.124.0 emits this specific diagnostic for a missing Worker.
@@ -108,7 +128,6 @@ export async function deployWithVapid({ config, run = runWrangler, env = process
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     if (process.argv.length > 2) throw new Error("This deployment script does not accept extra arguments. Configure the build through Wrangler/Vite instead.");
-    const { unstable_readConfig } = await import("wrangler");
     // Use the same generated Vite config for inspection and deployment.
     const config = unstable_readConfig({}, { useRedirectIfAvailable: true });
     await deployWithVapid({ config });
