@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { QueryClient } from "@tanstack/react-query";
-import { cloudflareQueryOptions, oauthFeedback } from "../src/web/cloudflare.ts";
+import { cloudflareQueryOptions, oauthFeedback, splitInboxInput } from "../src/web/cloudflare.ts";
 
 test("Cloudflare queries opt out of workspace polling and automatic retries", () => {
   const client = new QueryClient({ defaultOptions: { queries: { refetchInterval: 30_000 } } });
@@ -9,6 +9,21 @@ test("Cloudflare queries opt out of workspace polling and automatic retries", ()
   for (const field of ["refetchInterval", "refetchOnWindowFocus", "refetchOnReconnect", "retry"]) {
     assert.equal(options[field], false, field);
   }
+});
+
+test("inbox addresses select a zone or fill the custom domain without changing plain prefixes", () => {
+  const zones = [{ id: "z1", name: "Example.COM" }];
+  assert.equal(splitInboxInput("Support", zones), null);
+  assert.equal(splitInboxInput("", zones), null);
+  assert.deepEqual(splitInboxInput(" Hi+Shop @ EXAMPLE.com ", zones), {
+    localPart: "hi+shop", selected: "z1", custom: "",
+  });
+  assert.deepEqual(splitInboxInput("Hi@ Other.Example.com ", zones), {
+    localPart: "hi", selected: "custom", custom: "other.example.com",
+  });
+  assert.deepEqual(splitInboxInput(" Hi@ ", zones), { localPart: "hi", selected: null, custom: null });
+  assert.deepEqual(splitInboxInput("Hi@bad domain", []), { localPart: "hi", selected: null, custom: null });
+  assert.deepEqual(splitInboxInput("Hi@one@two", []), { localPart: "hi", selected: "custom", custom: "one@two" });
 });
 
 test("OAuth feedback cleans only callback parameters and never displays provider input", () => {

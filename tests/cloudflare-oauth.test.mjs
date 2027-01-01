@@ -5,6 +5,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
 import { requireSameOrigin } from "../src/worker/api/csrf.ts";
+import { apiClient, ProviderError, scopes as requestedScopes } from "../src/worker/api/cloudflare-client.ts";
 import { createCloudflareApi } from "../src/worker/api/cloudflare.ts";
 
 const origin = "https://example.com";
@@ -12,7 +13,7 @@ const base = origin + "/api/cloudflare";
 const oauth = "https://dash.cloudflare.com/oauth2/";
 const rest = "https://api.cloudflare.com/client/v4";
 const key = "cf_oauth_connection";
-const scopes = "offline_access user-details.read zone.read zone-settings.read zone-settings.write email-routing-rule.read email-routing-rule.write email-sending.read email-sending.write";
+const scopes = "offline_access user-details.read zone.read zone-settings.read zone-settings.write dns.read dns.write email-routing-rule.read email-routing-rule.write email-sending.read email-sending.write";
 const connection = {
   access_token: "access-placeholder",
   refresh_token: "refresh-placeholder",
@@ -24,6 +25,55 @@ const connection = {
 const ok = (result, result_info) => Response.json({ success: true, result, result_info });
 const fail = (status) => Response.json({ success: false, errors: [{ message: "access-placeholder" }] }, { status });
 const privateData = /access_token|refresh_token|client_secret|(?:secret|refresh|access)-placeholder/;
+
+test("authorization requests both DNS scopes and documents the same grants", () => {
+  assert.ok(requestedScopes.includes("dns.read"));
+  assert.ok(requestedScopes.includes("dns.write"));
+  assert.ok(readFileSync("docs/deployment.md", "utf8").includes(requestedScopes.join(" ")));
+});
+
+test("API failures keep only the first safe provider diagnostic", async () => {
+  const longMessage = "Service unavailable. ".repeat(12);
+  for (const [status, first, code, message] of [
+    [403, { code: 10000, message: " \tPermission\n  denied\u0000 " }, 10000, "Permission denied"],
+    [200, { code: 2008, message: "  MX conflict " }, 2008, "MX conflict"],
+    [500, { code: 12.5, message: longMessage }, null, longMessage.slice(0, 160)],
+    [200, { code: "9109", message: {} }, null, null],
+    [400, null, null, null],
+  ]) {
+    const request = apiClient(async () => Response.json({
+      success: false, errors: [first, { code: 9109, message: "Ignored" }],
+    }, { status }), connection.access_token);
+    await assert.rejects(request("/zones"), {
+      name: "ProviderError", stage: "api", status: status === 200 ? 502 : status,
+      cfCode: code, cfMessage: message,
+    });
+  }
+  const missingResult = apiClient(async () => Response.json({
+    success: true, result: null, errors: [{ code: 10, message: "No result" }],
+  }), connection.access_token);
+  await assert.rejects(missingResult("/zones"), { status: 502, cfCode: 10, cfMessage: "No result" });
+  const invalid = apiClient(async () => new Response("not JSON", { status: 403 }), connection.access_token);
+  await assert.rejects(invalid("/zones"), { status: 403, cfCode: null, cfMessage: null });
+  const error = new ProviderError(502);
+  assert.equal(error.cfCode, null);
+  assert.equal(error.cfMessage, null);
+});
+
+test("API diagnostics drop credentials, headers and URLs before truncation", async () => {
+  for (const message of [
+    "Invalid " + connection.access_token, "Authorization: Bearer sample", "X-Auth-Key: sample",
+    "Cookie: session=sample", "access_token=sample", "client_secret: sample",
+    "Check https://user:sample@example.com/?key=sample", "Bearer " + "a".repeat(200),
+    "Invalid " + "a".repeat(40), "refresh\u0000_token=sample", "X-Custom-Header: sample",
+    "Basic dXNlcjpzYW1wbGU", "Referer: sample", "session_id: sample", "Author\u0000ization: sample",
+  ]) {
+    const request = apiClient(async () => Response.json({
+      success: false, errors: [{ code: 99, message }],
+    }, { status: 400 }), connection.access_token);
+    await assert.rejects(request("/zones"), { cfCode: 99, cfMessage: null });
+  }
+});
 
 function fixture(handler = () => fail(500)) {
   const data = new Map();
@@ -375,6 +425,66 @@ const route = rest + "/zones/z1/email/routing";
 const senders = rest + "/zones/z1/email/sending/subdomains";
 const sender = { id: "s1", name: "example.com", enabled: true };
 const senderDns = senders + "/s1/dns";
+
+test("setup reports permission, MX and other failures safely at the failing step", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const dns = "POST " + route + "/dns";
+  const rules = "POST " + route + "/rules";
+  for (const [path, status, code, message, expected, reason] of [
+    [dns, 403, 10000, "Authorization: Bearer sample", 403, /HTTP 403, code 10000/],
+    [dns, 403, null, null, 403, /HTTP 403/],
+    [rules, 400, 9109, "Not permitted", 403, /HTTP 400, code 9109/],
+    [dns, 200, 10000, null, 403, /code 10000/],
+    [dns, 400, 2008, "MX conflict", 502, /non-Cloudflare.*MX.*Cloudflare DNS.*code 2008/i],
+    [rules, 500, 2008, "Try\nagain", 502, /exact routing rule.*HTTP 500, code 2008: Try again/],
+    [dns, 200, 99, "Service busy", 502, /enable Email Routing.*HTTP 502, code 99: Service busy/],
+    [dns, 502, null, connection.access_token, 502, /enable Email Routing.*\(HTTP 502\)/],
+  ]) {
+    const f = setupFixture(t, { [path]: () => Response.json({ success: false, errors: [{ code, message }] }, { status }) });
+    const res = await f.setup();
+    const body = await res.json();
+    const stage = path === rules ? "rule" : "routing";
+    assert.equal(res.status, expected);
+    assert.equal(body.steps[stage].status, "failed");
+    assert.equal(body.error, body.steps[stage].detail);
+    assert.match(body.error, reason);
+    if (expected === 403) {
+      assert.match(body.error, /insufficient.*permission/i);
+      assert.match(body.error, /disconnect.*reconnect.*Cloudflare/i);
+      assert.match(body.error, /OAuth client.*DNS Write.*Zone Settings Write/i);
+    }
+    const safe = message === connection.access_token || status === 403 ? null : message?.replace("\n", " ") ?? null;
+    const args = log.mock.calls.at(-1).arguments;
+    assert.deepEqual(args, ["cloudflare_setup_inbox_failed", {
+      stage, status: status === 200 ? 502 : status, cf_code: code, cf_message: safe, err_name: "ProviderError",
+    }]);
+    assert.doesNotMatch(JSON.stringify({ body, args }), privateData);
+    assert.doesNotMatch(JSON.stringify({ body, args }), /Authorization|Bearer|sample/);
+    assert.equal(f.sqlite.prepare("SELECT count(*) n FROM mailboxes").get().n, 0);
+  }
+});
+
+test("setup logs unconfirmed enablement, unexpected failures and 401 without leaking details", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const disabled = "Email Routing remained disabled after enable request";
+  for (const [respond, status, message, name] of [
+    [() => ok({ enabled: false }), 502, disabled, "ProviderError"],
+    [() => { throw new TypeError("secret-placeholder"); }, null, null, "TypeError"],
+    [() => fail(401), 401, null, "ProviderError"],
+  ]) {
+    const f = setupFixture(t, { ["POST " + route + "/dns"]: respond });
+    const res = await f.setup();
+    const body = await res.json();
+    assert.equal(res.status, status ?? 502);
+    if (status === 401) assert.equal(body.reconnect_required, true);
+    else assert.match(body.error, /enable Email Routing/);
+    if (message) assert.ok(body.error.includes(message));
+    assert.deepEqual(log.mock.calls.at(-1).arguments, ["cloudflare_setup_inbox_failed", {
+      stage: "routing", status, cf_code: null, cf_message: message, err_name: name,
+    }]);
+    assert.doesNotMatch(JSON.stringify(body), privateData);
+  }
+});
 
 function setupFixture(t, overrides = {}) {
   const sqlite = new DatabaseSync(":memory:");

@@ -3,7 +3,8 @@ const rest = "https://api.cloudflare.com/client/v4";
 const connectionKey = "cf_oauth_connection";
 export const scopes = [
   "offline_access", "user-details.read", "zone.read", "zone-settings.read",
-  "zone-settings.write", "email-routing-rule.read", "email-routing-rule.write",
+  "zone-settings.write", "dns.read", "dns.write",
+  "email-routing-rule.read", "email-routing-rule.write",
   "email-sending.read", "email-sending.write",
 ];
 
@@ -22,20 +23,39 @@ export class ProviderError extends Error {
   status: number;
   stage: "token" | "api";
   oauthError: string | null;
+  cfCode: number | null;
+  cfMessage: string | null;
 
-  constructor(status: number, stage: "token" | "api" = "api", oauthError: string | null = null) {
+  constructor(
+    status: number, stage: "token" | "api" = "api", oauthError: string | null = null,
+    cfCode: number | null = null, cfMessage: string | null = null,
+  ) {
     super("Cloudflare request failed");
     this.name = "ProviderError";
     this.status = status;
     this.stage = stage;
     this.oauthError = oauthError;
+    this.cfCode = cfCode;
+    this.cfMessage = cfMessage;
   }
 }
 
 interface ApiResult<T> {
   result: T;
   success: boolean;
+  errors?: { code?: unknown; message?: unknown }[];
   result_info?: { total_pages?: number; total_count?: number };
+}
+
+function safeApiMessage(value: unknown, token: string): string | null {
+  if (typeof value !== "string") return null;
+  const message = value.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim();
+  // Reject the whole message before truncation so partial credentials cannot escape.
+  if (!message || (token && (value.includes(token) || message.includes(token)))) return null;
+  const compact = message.replace(/[\s_-]/g, "");
+  if (/authorization|bearer|cookie|token|secret|password|apikey|xauth|sessionid/i.test(compact)) return null;
+  if (/\bbasic\s|[\/\\@=?&%]|(?:^|\s)[\w-]{1,64}\s*:|[\w-]{32,}/i.test(message)) return null;
+  return message.slice(0, 160);
 }
 
 export function apiClient(fetcher: typeof fetch, token: string) {
@@ -49,9 +69,14 @@ export function apiClient(fetcher: typeof fetch, token: string) {
       },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!response.ok) throw new ProviderError(response.status);
-    const data = await response.json<ApiResult<T>>();
-    if (!data.success || data.result == null) throw new ProviderError(502);
+    const data = await response.json<ApiResult<T>>().catch(() => null);
+    if (!response.ok || !data?.success || data.result == null) {
+      const first = Array.isArray(data?.errors) ? data.errors[0] : null;
+      const code = first?.code;
+      const cfCode = typeof code === "number" && Number.isInteger(code) ? code : null;
+      const cfMessage = safeApiMessage(first?.message, token);
+      throw new ProviderError(response.ok ? 502 : response.status, "api", null, cfCode, cfMessage);
+    }
     return data;
   };
 }

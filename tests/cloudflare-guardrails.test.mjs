@@ -82,6 +82,18 @@ function assertWorker(source) {
   visit(file);
 }
 
+test("the inbox domain picker stays inline and contains mobile scrolling", () => {
+  const inbox = readFileSync("src/web/components/CloudflareInbox.tsx", "utf8");
+  const settings = readFileSync("src/web/components/AgentSettings.tsx", "utf8");
+  assert.doesNotMatch(inbox, /SelectContent|ui\/select|position="popper"|createPortal/);
+  assert.match(inbox, /aria-expanded=/);
+  assert.match(inbox, /aria-controls=/);
+  assert.match(inbox, /placeholder="Filter domains…"/);
+  assert.match(inbox, /max-h-56 overflow-y-auto overscroll-contain touch-pan-y/);
+  assert.match(inbox, /splitInboxInput\(/);
+  assert.match(settings, /<DialogContent[^>]*max-h-\[85dvh\] overflow-y-auto overscroll-contain[^>]*>[^]*?<CloudflareInbox/);
+});
+
 const production = {
   main: "src/worker/index.ts",
   preview_urls: false,
