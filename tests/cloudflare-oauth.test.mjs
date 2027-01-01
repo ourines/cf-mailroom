@@ -442,3 +442,71 @@ test("a mismatched zone or failed D1 batch cannot leave a partial registration",
   assert.doesNotMatch(JSON.stringify(body), privateData);
   assert.equal(f.sqlite.prepare("SELECT count(*) n FROM domains").get().n, 0);
 });
+
+test("a slow refresh cannot restore a disconnected or replaced connection", async () => {
+  for (const next of [null, { ...connection, access_token: "different" }]) {
+    const f = fixture((req) => {
+      if (req.url !== oauth + "token") return ok([]);
+      if (next) f.data.set(key, next);
+      else f.data.delete(key);
+      return Response.json({ access_token: "late", expires_in: 3600 });
+    });
+    f.data.set(key, { ...connection, expires_at: Date.now() });
+    const res = await f.get("/zones");
+    assert.equal(res.status, 401);
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.data.get(key) ?? null, next);
+    assert.equal(f.calls.length, 1);
+  }
+});
+
+test("sending identifiers from tag work for both zone display and DNS verification", async (t) => {
+  const tagged = { tag: "s1", name: "example.com", enabled: true };
+  const f = setupFixture(t, {
+    ...ready,
+    ["GET " + rest + "/zones?status=active&per_page=50&page=1"]: () => ok([{ id: "z1", name: tagged.name }]),
+    ["GET " + senders]: () => ok([tagged]),
+  });
+  const { zones } = await (await f.get("/zones")).json();
+  assert.equal(zones[0].sending_subdomain_id, "s1");
+  const { steps } = await (await f.setup()).json();
+  assert.equal(steps.sending.status, "ready");
+});
+
+test("disabled sending and unresolved DNS conflicts tell users what to fix", async (t) => {
+  for (const enabled of [false, true]) {
+    const f = setupFixture(t, {
+      ["GET " + senders]: () => ok([{ ...sender, enabled }]),
+      ["GET " + senderDns + "/status"]: () => ok({ status: "misconfigured" }),
+      ["POST " + senderDns]: () => ok({ status: "misconfigured", errors: [{ code: "spf.multiple" }] }),
+    });
+    const { steps } = await (await f.setup()).json();
+    assert.equal(steps.sending.status, "manual_action_required");
+    assert.equal(steps.registration.status, "registered");
+  }
+});
+
+test("unconfirmed routing and incomplete rule scans do not grant inbox access", async (t) => {
+  for (const [path, result] of [
+    ["POST " + route + "/dns", {}],
+    ["POST " + route + "/rules", { enabled: false }],
+    ["GET " + route + "/rules?per_page=50", null],
+  ]) {
+    const f = setupFixture(t, { [path]: () => ok(result) });
+    const res = await f.setup();
+    assert.equal(res.status, 502);
+    assert.equal(f.sqlite.prepare("SELECT count(*) n FROM mailboxes").get().n, 0);
+  }
+});
+
+test("expired tokens without a refresh token and provider 401s prompt reconnection", async () => {
+  const f = fixture(() => fail(401));
+  f.data.set(key, { ...connection, expires_at: Date.now() - 1, refresh_token: null });
+  assert.equal((await f.get("/zones")).status, 401);
+  assert.equal(f.calls.length, 0);
+  f.data.set(key, connection);
+  const res = await f.get("/zones");
+  assert.equal(res.status, 401);
+  assert.equal((await res.json()).reconnect_required, true);
+  assert.equal(f.calls.length, 1);
+});
