@@ -1,11 +1,13 @@
 import { Hono } from "hono";
 import { withMcp } from "../mcp/index.ts";
 import { api } from "./api";
+import { emails } from "./api/emails.ts";
 import { requireWebAccess } from "./api/access.ts";
 import { processDraftRun } from "./agent/draft";
 import { receiveEmail } from "./email/receive";
 
 const app = new Hono<{ Bindings: Env }>();
+app.route("/", emails);
 app.use("/api/*", requireWebAccess);
 app.route("/api", api);
 
