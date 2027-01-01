@@ -122,13 +122,14 @@ Register a Cloudflare OAuth client with the exact callback URL
 Allow the following scopes.
 
 ```text
-offline_access user-details.read zone.read zone-settings.read zone-settings.write email-routing-rule.read email-routing-rule.write email-sending.read email-sending.write
+offline_access user-details.read zone.read zone-settings.read zone-settings.write dns.read dns.write email-routing-rule.read email-routing-rule.write email-sending.read email-sending.write
 ```
 
 Set `CLOUDFLARE_OAUTH_CLIENT_ID` and `CLOUDFLARE_OAUTH_CLIENT_SECRET` as
 Worker secrets. If the deployed Worker has a different name, set
 `CLOUDFLARE_WORKER_NAME` to that name (default `mailroom`). Without both
-credentials the app uses manual setup.
+credentials the app uses manual setup. After adding scopes to an existing
+client, disconnect and reconnect to grant the new permissions.
 
 Only connect an account if everyone admitted by Access should be able to
 configure inboxes with it. The workspace shares one connection in `OAUTH_KV`.

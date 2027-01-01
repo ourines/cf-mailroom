@@ -169,7 +169,7 @@ export async function setupInbox(
   const address = local_part + "@" + domain;
   const skipped = { status: "skipped", detail: "Not attempted." } as const;
   const steps: InboxSetupSteps = { routing: skipped, rule: skipped, sending: skipped, registration: skipped };
-  const fail = (step: keyof InboxSetupSteps, error: string, status: 400 | 502) => {
+  const fail = (step: keyof InboxSetupSteps, error: string, status: 400 | 403 | 502) => {
     steps[step] = { status: "failed", detail: error };
     return { status, body: { steps, error } };
   };
@@ -190,7 +190,9 @@ export async function setupInbox(
       steps.routing = { status: "already_enabled", detail: "Incoming mail is already enabled." };
     } else {
       const enabled = await request<Routing>(path + "/routing/dns", { name: domain });
-      if (enabled.result.enabled !== true) throw new ProviderError(502);
+      if (enabled.result.enabled !== true) {
+        throw new ProviderError(502, "api", null, null, "Email Routing remained disabled after enable request");
+      }
       steps.routing = { status: "enabled", detail: "Added the required mail DNS records." };
     }
     stage = "rule";
@@ -204,12 +206,33 @@ export async function setupInbox(
     steps.registration = { status: "registered", detail: address + " is in your inbox list." };
     return { status: 200 as const, body: { ...records, steps } };
   } catch (error) {
-    if (error instanceof ProviderError && error.status === 401) throw error;
+    const provider = error instanceof ProviderError ? error : null;
+    console.error("cloudflare_setup_inbox_failed", {
+      stage,
+      status: provider?.status ?? null,
+      cf_code: provider?.cfCode ?? null,
+      cf_message: provider?.cfMessage ?? null,
+      err_name: error instanceof Error ? error.name : typeof error,
+    });
+    if (provider?.status === 401) throw error;
+
+    const code = provider?.cfCode;
+    const diagnostic = provider ? `HTTP ${provider.status}` + (code != null ? `, code ${code}` : "") : "";
+    if (provider?.status === 403 || code === 10000 || code === 9109) {
+      return fail(stage,
+        "Insufficient permissions. Check that the Cloudflare OAuth client allows DNS Write and Zone Settings Write, " +
+        `then disconnect and reconnect Cloudflare. (${diagnostic})`, 403);
+    }
+    if (stage === "routing" && code === 2008) {
+      return fail(stage,
+        `Conflicting non-Cloudflare MX records. Review and remove them in Cloudflare DNS before retrying. (${diagnostic})`, 502);
+    }
     const detail = {
       routing: "Couldn’t enable Email Routing. Check the zone and its MX records.",
       rule: "Couldn’t confirm the exact routing rule. Check your Email Routing permissions.",
       registration: "Couldn’t save this inbox. Try again to finish registration.",
     };
-    return fail(stage, detail[stage], 502);
+    const message = provider?.cfMessage ? ": " + provider.cfMessage : "";
+    return fail(stage, detail[stage] + (diagnostic ? ` (${diagnostic}${message})` : ""), 502);
   }
 }

@@ -66,6 +66,7 @@ test("API diagnostics drop credentials, headers and URLs before truncation", asy
     "Cookie: session=sample", "access_token=sample", "client_secret: sample",
     "Check https://user:sample@example.com/?key=sample", "Bearer " + "a".repeat(200),
     "Invalid " + "a".repeat(40), "refresh\u0000_token=sample", "X-Custom-Header: sample",
+    "Basic dXNlcjpzYW1wbGU", "Referer: sample", "session_id: sample", "Author\u0000ization: sample",
   ]) {
     const request = apiClient(async () => Response.json({
       success: false, errors: [{ code: 99, message }],

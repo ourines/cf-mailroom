@@ -93,6 +93,7 @@ test("the inbox domain picker stays inline and contains mobile scrolling", () =>
   assert.match(inbox, /splitInboxInput\(/);
   assert.match(settings, /<DialogContent[^>]*max-h-\[85dvh\] overflow-y-auto overscroll-contain[^>]*>[^]*?<CloudflareInbox/);
 });
+
 const production = {
   main: "src/worker/index.ts",
   preview_urls: false,
