@@ -546,6 +546,14 @@ test("setup validates inputs before any provider call or database write", async 
   assert.equal(f.sqlite.prepare("SELECT count(*) n FROM domains").get().n, 0);
 });
 
+test("root routing uses an empty POST when the zone name is missing or differs only in case", async (t) => {
+  for (const name of [undefined, "EXAMPLE.com"]) {
+    const f = setupFixture(t, { ["GET " + route]: () => ok({ enabled: false, name }) });
+    assert.equal((await f.setup()).status, 200);
+    assert.deepEqual(f.writes[0], ["POST " + route + "/dns", ""]);
+  }
+});
+
 test("enables routing, creates one literal rule, adds sending and registers idempotently", async (t) => {
   const f = setupFixture(t);
   f.sqlite.exec("INSERT INTO domains (name) VALUES ('example.com')");
@@ -560,11 +568,14 @@ test("enables routing, creates one literal rule, adds sending and registers idem
   assert.equal(steps.sending.status, "enabled_pending_dns");
   assert.equal(steps.registration.status, "registered");
   assert.deepEqual(f.writes.map(([path, body]) => [path, body && JSON.parse(body)]), [
-    ["POST " + route + "/dns", { name: "example.com" }],
+    ["POST " + route + "/dns", ""],
     ["POST " + route + "/rules", workerRule],
     ["POST " + senders, { name: "example.com" }],
     ["POST " + senderDns, ""],
   ]);
+  const dns = f.calls.find((r) => r.method === "POST" && r.url === route + "/dns");
+  assert.equal(dns.body, null);
+  assert.equal(dns.headers.has("content-type"), false);
   f.sqlite.exec("UPDATE mailboxes SET agent_mode = 'draft'");
   const second = await (await f.setup({ ...input, zone_id: "z1" })).json();
   assert.equal(second.mailbox.id, mailbox.id);

@@ -217,7 +217,8 @@ export async function setupInbox(
     }
     if (!result.enabled) {
       stage = "routing";
-      const enabled = await request<Routing>(path + "/routing/dns", { name: domain });
+      const dnsBody = result.name && result.name.toLowerCase() !== domain ? { name: domain } : null;
+      const enabled = await request<Routing>(path + "/routing/dns", dnsBody);
       if (enabled.result.enabled !== true) {
         throw new ProviderError(502, "api", null, null, "Email Routing remained disabled after enable request");
       }
