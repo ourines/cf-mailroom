@@ -85,7 +85,7 @@ export function createCloudflareApi(fetcher: typeof fetch = fetch) {
       path: callbackPath, httpOnly: true, secure: !local, sameSite: "Lax", maxAge: stateTtl,
     });
     const params = new URLSearchParams({
-      client_id: c.env.CLOUDFLARE_OAUTH_CLIENT_ID!,
+      client_id: c.env.CLOUDFLARE_OAUTH_CLIENT_ID!.trim(),
       redirect_uri: origin + callbackPath, response_type: "code", scope: scopes.join(" "),
       state, code_challenge_method: "S256", code_challenge: base64url(new Uint8Array(digest)),
     });
@@ -93,28 +93,41 @@ export function createCloudflareApi(fetcher: typeof fetch = fetch) {
   });
 
   app.get("/oauth/callback", async (c) => {
-    const fail = (reason: string) => c.redirect(defaultReturn + "&cf_oauth=error&cf_reason=" + reason);
+    const { origin } = new URL(c.req.url);
+    let returnTo = defaultReturn;
+    const finish = (reason?: string) => {
+      const target = new URL(returnTo, origin);
+      target.searchParams.delete("cf_reason");
+      target.searchParams.set("cf_oauth", reason ? "error" : "connected");
+      if (reason) target.searchParams.set("cf_reason", reason);
+      return c.redirect(target.pathname + target.search + target.hash);
+    };
     const { state, code, error } = c.req.query();
     if (!state || !/^[\w-]{43}$/.test(state) || state !== getCookie(c, "cf_oauth_state")) {
-      return fail("invalid_state");
+      return finish("invalid_state");
     }
     deleteCookie(c, "cf_oauth_state", { path: callbackPath });
     try {
       const key = "cf_oauth_state:" + state;
       const saved = await c.env.OAUTH_KV.get<OAuthState>(key, "json");
-      if (!saved) return fail("invalid_state");
+      if (!saved) return finish("invalid_state");
+      const expired = Date.now() - saved.created_at >= stateTtl * 1000;
+      if (!expired) returnTo = safeReturn(saved.return_to);
       await c.env.OAUTH_KV.delete(key);
-      if (Date.now() - saved.created_at >= stateTtl * 1000) return fail("invalid_state");
-      if (error) return fail("authorization_denied");
-      if (!code || !configured(c.env)) return fail("invalid_request");
-      const { origin } = new URL(c.req.url);
+      if (expired) return finish("invalid_state");
+      if (error) return finish("authorization_denied");
+      if (!code || !configured(c.env)) return finish("invalid_request");
       await connect(c.env, fetcher, code, saved.code_verifier, origin + callbackPath);
-      const target = new URL(safeReturn(saved.return_to), origin);
-      target.searchParams.delete("cf_reason");
-      target.searchParams.set("cf_oauth", "connected");
-      return c.redirect(target.pathname + target.search + target.hash);
-    } catch {
-      return fail("connection_failed");
+      return finish();
+    } catch (err) {
+      const provider = err instanceof ProviderError ? err : null;
+      console.error("cloudflare_oauth_callback_failed", {
+        stage: provider?.stage ?? "callback",
+        status: provider?.status ?? null,
+        oauth_error: provider?.oauthError ?? null,
+        err_name: err instanceof Error ? err.name : typeof err,
+      });
+      return finish("connection_failed");
     }
   });
 

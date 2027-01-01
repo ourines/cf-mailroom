@@ -20,10 +20,15 @@ interface Connection {
 
 export class ProviderError extends Error {
   status: number;
+  stage: "token" | "api";
+  oauthError: string | null;
 
-  constructor(status: number) {
+  constructor(status: number, stage: "token" | "api" = "api", oauthError: string | null = null) {
     super("Cloudflare request failed");
+    this.name = "ProviderError";
     this.status = status;
+    this.stage = stage;
+    this.oauthError = oauthError;
   }
 }
 
@@ -37,7 +42,7 @@ export function apiClient(fetcher: typeof fetch, token: string) {
   return async function request<T>(path: string, body?: object | null): Promise<ApiResult<T>> {
     const response = await fetcher(rest + path, {
       method: body === undefined ? "GET" : "POST",
-      redirect: "error",
+      redirect: "manual",
       headers: {
         Authorization: "Bearer " + token,
         ...(body && { "Content-Type": "application/json" }),
@@ -62,16 +67,34 @@ export function readConnection(env: Env) {
 }
 
 function oauthPost(env: Env, fetcher: typeof fetch, path: string, fields: Record<string, string>) {
-  const auth = btoa(env.CLOUDFLARE_OAUTH_CLIENT_ID + ":" + env.CLOUDFLARE_OAUTH_CLIENT_SECRET);
+  const auth = btoa(env.CLOUDFLARE_OAUTH_CLIENT_ID!.trim() + ":" + env.CLOUDFLARE_OAUTH_CLIENT_SECRET!.trim());
   return fetcher(oauth + path, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     headers: {
       Authorization: "Basic " + auth,
+      Accept: "application/json",
+      "User-Agent": "cf-mailroom/1.0",
       "Content-Type": "application/x-www-form-urlencoded",
     },
-    body: new URLSearchParams(fields),
+    body: new URLSearchParams(fields).toString(),
   });
+}
+
+const oauthErrors = new Set([
+  "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client", "unsupported_grant_type",
+  "invalid_scope", "access_denied", "server_error", "temporarily_unavailable", "forbidden",
+]);
+
+async function readOAuthError(response: Response): Promise<string | null> {
+  try {
+    const data = await response.json<{ error?: unknown } | null>();
+    const error = data?.error;
+    return typeof error === "string" && /^[a-z_]{1,40}$/.test(error) && oauthErrors.has(error)
+      ? error : "other";
+  } catch {
+    return null;
+  }
 }
 
 async function exchange(
@@ -81,19 +104,20 @@ async function exchange(
   previous?: Connection,
 ): Promise<Connection> {
   const response = await oauthPost(env, fetcher, "token", fields);
-  if (!response.ok) throw new ProviderError(response.status);
+  if (!response.ok) throw new ProviderError(response.status, "token", await readOAuthError(response));
   const token = await response.json<{
-    access_token: string; refresh_token?: string; expires_in: number; scope?: string;
+    access_token: string; refresh_token?: string; expires_in?: number | string | null; scope?: string;
   }>();
+  const expiresIn = typeof token.expires_in === "string" ? Number(token.expires_in) : token.expires_in ?? 3600;
   if (typeof token.access_token !== "string" || !token.access_token ||
-      !Number.isFinite(token.expires_in) || token.expires_in <= 0) {
-    throw new ProviderError(502);
+      !Number.isFinite(expiresIn) || expiresIn <= 0) {
+    throw new ProviderError(502, "token");
   }
   const granted = (token.scope ?? previous?.scope ?? scopes.join(" ")).split(/\s+/);
   return {
     access_token: token.access_token,
     refresh_token: token.refresh_token || previous?.refresh_token || null,
-    expires_at: Date.now() + token.expires_in * 1000,
+    expires_at: Date.now() + expiresIn * 1000,
     scope: scopes.filter((scope) => granted.includes(scope)).join(" "),
     connected_at: previous?.connected_at ?? new Date().toISOString(),
     user_email: previous?.user_email ?? null,
