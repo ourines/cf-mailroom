@@ -32,7 +32,7 @@ export function replyRecipients(message: Pick<Email, "replyTo" | "from">): strin
   return from ? [from] : [];
 }
 
-export async function rawFingerprint(raw: ArrayBuffer): Promise<string> {
+export async function rawFingerprint(raw: ArrayBuffer | Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", raw);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }

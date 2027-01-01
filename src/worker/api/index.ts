@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { requireSameOrigin } from "./csrf.ts";
 import { createCloudflareApi } from "./cloudflare.ts";
 import { isDomainName, isLocalPart } from "../../shared/inbox-address.ts";
+import { apiKeys } from "./api-keys.ts";
 import { composeApi } from "./compose.ts";
 import {
   DraftRevisionError,
@@ -37,6 +38,7 @@ import type {
 
 export const api = new Hono<{ Bindings: Env }>();
 api.use("*", requireSameOrigin);
+api.route("/api-keys", apiKeys);
 api.route("/compose", composeApi);
 api.route("/cloudflare", createCloudflareApi());
 

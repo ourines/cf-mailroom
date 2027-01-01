@@ -5,6 +5,7 @@ interface OutboundEmailBinding {
     subject: string;
     text?: string;
     html?: string;
+    replyTo?: string;
     attachments?: Array<{
       content: string | ArrayBuffer | ArrayBufferView;
       filename: string;

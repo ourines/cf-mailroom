@@ -17,7 +17,10 @@ export interface OutgoingEmail {
   from: { address: string; name?: string };
   to: string[];
   subject: string;
-  text: string;
+  text?: string;
+  html?: string;
+  replyTo?: string | string[];
+  headers?: Record<string, string>;
   attachments?: OutgoingAttachment[];
   /** RFC Message-ID of the message being replied to */
   inReplyTo?: string;
@@ -30,17 +33,7 @@ export interface OutgoingEmail {
 }
 
 export interface SendEmailEnv {
-  EMAIL: {
-    send(message: {
-      from: string | { email: string; name?: string };
-      to: string | Array<string | { email: string; name?: string }>;
-      subject: string;
-      text?: string;
-      html?: string;
-      attachments?: OutgoingAttachment[];
-      headers?: Record<string, string>;
-    }): Promise<{ messageId: string }>;
-  };
+  EMAIL: OutboundEmailBinding;
 }
 
 export interface SendResult {
@@ -51,8 +44,31 @@ export interface SendResult {
   messageId: string;
 }
 
+const reservedHeaders = new Set([
+  "from", "to", "cc", "bcc", "subject", "reply-to", "date", "message-id", "mime-version",
+  "content-type", "content-transfer-encoding", "dkim-signature", "received", "return-path",
+  "authentication-results", "in-reply-to", "references", "auto-submitted", "x-mailroom-attempt",
+]);
+
+export function validCustomHeaders(headers: unknown): headers is Record<string, string> {
+  if (!headers || typeof headers !== "object" || Array.isArray(headers)) return false;
+  return Object.entries(headers).every(([name, value]) =>
+    /^[a-zA-Z0-9!#$%&'*+.^_`|~-]+$/.test(name) && !reservedHeaders.has(name.toLowerCase()) &&
+    typeof value === "string" && !/[\r\n\0]/.test(value)
+  );
+}
+
 export async function sendEmail(env: SendEmailEnv, mail: OutgoingEmail): Promise<SendResult> {
-  const headers: Record<string, string> = {};
+  // Compose also supports attachment-only messages with an empty text part.
+  if (!mail.text?.trim() && !mail.html?.trim() && !mail.attachments?.length) {
+    throw new Error("A message body is required");
+  }
+  if (mail.headers !== undefined && !validCustomHeaders(mail.headers)) {
+    throw new Error("Invalid or reserved email header");
+  }
+  const replyTo = Array.isArray(mail.replyTo) ? mail.replyTo.join(", ") : mail.replyTo;
+  if (replyTo && /[\r\n]/.test(replyTo)) throw new Error("Invalid reply address");
+  const headers: Record<string, string> = { ...mail.headers };
   if (mail.inReplyTo) headers["In-Reply-To"] = mail.inReplyTo;
   if (mail.references?.length) headers["References"] = mail.references.join(" ");
   if (mail.autoSubmitted) headers["Auto-Submitted"] = mail.autoSubmitted;
@@ -64,7 +80,9 @@ export async function sendEmail(env: SendEmailEnv, mail: OutgoingEmail): Promise
       : mail.from.address,
     to: mail.to,
     subject: mail.subject,
-    text: mail.text,
+    ...(mail.text !== undefined ? { text: mail.text } : {}),
+    ...(mail.html !== undefined ? { html: mail.html } : {}),
+    ...(replyTo ? { replyTo } : {}),
     ...(mail.attachments?.length ? { attachments: mail.attachments } : {}),
     headers,
   });

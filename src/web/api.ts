@@ -1,3 +1,4 @@
+import type { ApiEmailLog, ApiKeyInput, ApiKeyMetadata } from "../shared/api-keys";
 import type {
   BrowserPushSubscription,
   ComposeAttemptResult,
@@ -128,6 +129,19 @@ export const setupCloudflareInbox = (input: InboxSetupInput) =>
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
+
+export const fetchApiKeys = () => request<ApiKeyMetadata[]>("/api-keys");
+export const fetchApiEmailLogs = () => request<ApiEmailLog[]>("/api-keys/logs?limit=10");
+
+export const createApiKey = (input: ApiKeyInput) =>
+  request<ApiKeyMetadata & { key: string }>("/api-keys", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+
+export const revokeApiKey = (id: string) =>
+  request<{ id: string }>(`/api-keys/${encodeURIComponent(id)}`, { method: "DELETE" });
 
 export const fetchDomains = () => request<Domain[]>("/domains");
 
