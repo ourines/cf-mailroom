@@ -47,6 +47,9 @@ function fixture(handler = () => fail(500)) {
   const app = new Hono();
   app.use("*", requireSameOrigin);
   app.route("/api/cloudflare", createCloudflareApi(async (url, init) => {
+    if (init.redirect === "error") throw new TypeError('Invalid redirect value. Use "follow" or "manual".');
+    assert.equal(init.redirect, "manual");
+    if (url.startsWith(oauth)) assert.equal(typeof init.body, "string");
     const req = new Request(url, init);
     calls.push(req);
     return handler(req);
@@ -116,7 +119,10 @@ test("callback consumes browser-bound state before token exchange, and exposes o
       ? Response.json({ access_token: connection.access_token, refresh_token: connection.refresh_token, expires_in: 3600, scope: scopes })
       : ok({ id: "user", email: connection.user_email });
   });
-  const { state, callback } = await begin(f, "/settings/general?from=setup");
+  f.env.CLOUDFLARE_OAUTH_CLIENT_ID = " client ";
+  f.env.CLOUDFLARE_OAUTH_CLIENT_SECRET = " " + f.env.CLOUDFLARE_OAUTH_CLIENT_SECRET + "\n";
+  const { url, state, callback } = await begin(f, "/settings/general?from=setup");
+  assert.equal(url.searchParams.get("client_id"), "client");
   const saved = f.data.get("cf_oauth_state:" + state);
   const res = await callback();
   assert.equal(res.status, 302);
@@ -125,6 +131,8 @@ test("callback consumes browser-bound state before token exchange, and exposes o
   const [token, user] = f.calls;
   assert.equal(token.url, oauth + "token");
   assert.equal(token.method, "POST");
+  assert.equal(token.headers.get("accept"), "application/json");
+  assert.equal(token.headers.get("user-agent"), "cf-mailroom/1.0");
   assert.match(token.headers.get("content-type"), /^application\/x-www-form-urlencoded/);
   assert.equal(token.headers.get("authorization"), "Basic " + btoa("client:secret-placeholder"));
   assert.deepEqual(Object.fromEntries(await token.formData()), {
@@ -143,14 +151,14 @@ test("callback consumes browser-bound state before token exchange, and exposes o
     user_email: connection.user_email, connected_at: stored.connected_at,
   });
   assert.doesNotMatch(JSON.stringify([status, ...res.headers]), privateData);
-  assert.match((await callback()).headers.get("location"), /cf_oauth=error/);
+  assert.equal((await callback()).headers.get("location"), "/?settings=domains&cf_oauth=error&cf_reason=invalid_state");
   assert.equal(f.calls.length, 2);
 });
 
 test("rejects forged, expired, cancelled and missing-code callbacks without reflecting errors", async () => {
   const f = fixture();
-  const forged = await begin(f);
-  const expired = await begin(f);
+  const forged = await begin(f, "/settings/general");
+  const expired = await begin(f, "/settings/general");
   f.data.get("cf_oauth_state:" + expired.state).created_at -= 601_000;
   const cancelled = await begin(f);
   const missing = await begin(f);
@@ -167,7 +175,99 @@ test("rejects forged, expired, cancelled and missing-code callbacks without refl
   assert.equal(f.calls.length, 0);
 });
 
-test("unsafe return paths stay local and profile failure is optional", async () => {
+test("denial and missing code replace stale OAuth parameters on the saved return path", async () => {
+  const f = fixture();
+  for (const [params, reason] of [["error=secret-placeholder", "authorization_denied"], ["", "invalid_request"]]) {
+    const auth = await begin(f, "/settings/general?cf_reason=old&from=setup&cf_oauth=connected&cf_reason=stale#tab");
+    const res = await auth.callback(params);
+    assert.equal(res.headers.get("location"), "/settings/general?from=setup&cf_oauth=error&cf_reason=" + reason + "#tab");
+    assert.doesNotMatch(res.headers.get("location"), privateData);
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test("string, missing and null token lifetimes give the expected expiry", async () => {
+  for (const expires_in of ["3600", "900", undefined, null]) {
+    const f = fixture((req) => req.url === oauth + "token"
+      ? Response.json({ access_token: connection.access_token, expires_in })
+      : ok({ id: "user" }));
+    const auth = await begin(f);
+    const before = Date.now();
+    assert.equal((await auth.callback()).headers.get("location"), "/?settings=domains&cf_oauth=connected");
+    const lifetime = expires_in === "900" ? 900_000 : 3600_000;
+    const { expires_at } = f.data.get(key);
+    assert.ok(expires_at >= before + lifetime && expires_at <= Date.now() + lifetime);
+  }
+});
+
+test("invalid token lifetimes fail at the token stage without storing a connection", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  for (const expires_in of [0, -1, "", "NaN", "Infinity", true, [3600]]) {
+    const f = fixture(() => Response.json({ access_token: connection.access_token, expires_in }));
+    const res = await (await begin(f)).callback();
+    assert.match(res.headers.get("location"), /cf_reason=connection_failed/);
+    assert.equal(f.data.has(key), false);
+    assert.deepEqual(log.mock.calls.at(-1).arguments[1], {
+      stage: "token", status: 502, oauth_error: null, err_name: "ProviderError",
+    });
+  }
+});
+
+test("token errors return to settings and log only allowlisted diagnostics", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const cases = [
+    ["invalid_grant", "invalid_grant"], ["unknown_error", "other"], ["secret-placeholder", "other"],
+    [["invalid_grant"], "other"], [null, null],
+  ];
+  for (const [index, [error, expected]] of cases.entries()) {
+    const f = fixture(() => error === null
+      ? new Response("secret-placeholder", { status: 400 })
+      : Response.json({
+        error, error_description: "secret-placeholder token-placeholder",
+        access_token: connection.access_token, refresh_token: connection.refresh_token,
+      }, { status: 400 }));
+    const auth = await begin(f, "/settings/general");
+    const verifier = f.data.get("cf_oauth_state:" + auth.state).code_verifier;
+    const res = await auth.callback("code=code-placeholder");
+    assert.equal(res.headers.get("location"), "/settings/general?cf_oauth=error&cf_reason=connection_failed");
+    assert.equal(f.data.has(key), false);
+    assert.deepEqual(log.mock.calls[index].arguments, ["cloudflare_oauth_callback_failed", {
+      stage: "token", status: 400, oauth_error: expected, err_name: "ProviderError",
+    }]);
+    const serialized = JSON.stringify(log.mock.calls.map((call) => call.arguments));
+    assert.doesNotMatch(serialized, privateData);
+    assert.doesNotMatch(serialized, /error_description|code_verifier|code-placeholder|token-placeholder/);
+    assert.ok(!serialized.includes(verifier));
+  }
+  assert.equal(log.mock.callCount(), cases.length);
+});
+
+test("unexpected callback errors expose only the error name and use a safe return path", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const f = fixture(() => { throw new TypeError("secret-placeholder"); });
+  const auth = await begin(f, "/settings/general");
+  f.data.get("cf_oauth_state:" + auth.state).return_to = "//evil.example.com";
+  const res = await auth.callback();
+  assert.equal(res.headers.get("location"), "/?settings=domains&cf_oauth=error&cf_reason=connection_failed");
+  assert.deepEqual(log.mock.calls[0].arguments, ["cloudflare_oauth_callback_failed", {
+    stage: "callback", status: null, oauth_error: null, err_name: "TypeError",
+  }]);
+});
+
+test("redirects from the token and API endpoints fail without being followed", async (t) => {
+  const log = t.mock.method(console, "error", () => {});
+  const f = fixture(() => Response.redirect("https://other.example.com", 307));
+  const res = await (await begin(f)).callback();
+  assert.match(res.headers.get("location"), /cf_reason=connection_failed/);
+  assert.equal(log.mock.calls[0].arguments[1].status, 307);
+  assert.equal(f.data.has(key), false);
+  f.data.set(key, connection);
+  assert.equal((await f.get("/zones")).status, 502);
+  assert.equal(f.calls.length, 2);
+});
+
+test("unsafe return paths stay local and profile failure is optional", async (t) => {
+  t.mock.method(console, "error", () => {});
   for (const path of ["//evil.example.com", "/\\evil.example.com", "/x/..//evil.example.com", "/\t/evil.example.com", "https://evil.example.com"]) {
     const f = fixture((req) => req.url === oauth + "token"
       ? Response.json({ access_token: connection.access_token, expires_in: 3600 })
