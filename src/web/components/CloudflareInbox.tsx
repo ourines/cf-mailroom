@@ -47,7 +47,6 @@ function SetupResults({ steps }: { steps: InboxSetupSteps }) {
             </div>
             <p className="mt-1 text-sm leading-5 text-muted-foreground [overflow-wrap:anywhere]">
               {steps[key].detail}
-              {steps[key].status === "conflict" && " Choose a different prefix or domain."}
             </p>
           </li>
         );
@@ -167,10 +166,11 @@ export function CloudflareInbox(props: {
 
       <div className="my-4 min-w-0">
         {valid && (
-          <output className="block text-base font-semibold tracking-tight [overflow-wrap:anywhere]">
+          <output className="block text-base font-semibold tracking-tight tabular-nums [overflow-wrap:anywhere]">
             {setup.data?.mailbox.address ?? localPart + "@" + domain}
           </output>
         )}
+        {conflict && <p role="alert" className="mt-1 text-destructive">Choose a different prefix or domain.</p>}
         {!steps && <p className="mt-1 text-sm leading-5 text-muted-foreground [overflow-wrap:anywhere]">
           Adds mail DNS records and routes only this address to {props.worker}. Existing rules stay in place.
         </p>}

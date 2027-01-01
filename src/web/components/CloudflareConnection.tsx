@@ -44,7 +44,7 @@ export function ConnectButton({ reconnect = false }: { reconnect?: boolean }) {
   const { pathname } = useLocation();
   const params = new URLSearchParams({ return_to: pathname });
   return (
-    <Button asChild className="min-h-11 active:scale-[0.97]">
+    <Button asChild className="min-h-11 transition-transform active:scale-[0.97] motion-reduce:transition-none">
       <a href={"/api/cloudflare/oauth/start?" + params}>
         <Link2 aria-hidden="true" />
         {reconnect ? "Reconnect Cloudflare" : "Connect Cloudflare"}
@@ -92,7 +92,7 @@ export function CloudflareConnection({
             </p>
           </div>
           <Button
-            type="button" variant="outline" className="min-h-11 active:scale-[0.97]"
+            type="button" variant="outline" className="min-h-11 transition-transform active:scale-[0.97] motion-reduce:transition-none"
             disabled={busy || disconnect.isPending}
             onClick={() => {
               if (window.confirm("Disconnect Cloudflare for this workspace? Existing inboxes and routing rules will stay in place.")) {

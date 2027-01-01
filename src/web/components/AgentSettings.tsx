@@ -619,9 +619,9 @@ export function AgentSettings(props: {
       >
         <DialogContent
           showCloseButton={!setupBusy}
-          className={`max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto [&_[data-slot=dialog-close]]:size-11 [&_[data-slot=dialog-close]]:top-1 [&_[data-slot=dialog-close]]:right-1 ${inboxSetup ? "sm:max-w-[40rem]" : "sm:max-w-md"}`}
+          className={`max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto [&_[data-slot=dialog-close]]:size-11 [&_[data-slot=dialog-close]]:focus-visible:ring-inset [&_[data-slot=dialog-close]]:top-1 [&_[data-slot=dialog-close]]:right-1 ${inboxSetup ? "sm:max-w-[40rem]" : "sm:max-w-md"}`}
         >
-          <DialogHeader>
+          <DialogHeader className="min-h-6 justify-center">
             <DialogTitle>{inboxSetup ? "Set up inbox" : "Add inbox"}</DialogTitle>
             <DialogDescription className="sr-only">Configure routing and sending for an email address.</DialogDescription>
           </DialogHeader>
