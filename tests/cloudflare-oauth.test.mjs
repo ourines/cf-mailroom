@@ -612,6 +612,7 @@ test("forward, disabled and other Worker rules require confirmation before repla
     const res = await f.setup();
     assert.equal(res.status, 409);
     const body = await res.json();
+    assert.equal(body.steps.routing.status, "already_enabled");
     assert.deepEqual(body.steps.rule, { status: "conflict", detail });
     assert.equal(body.steps.sending.status, "skipped");
     assert.equal(body.steps.registration.status, "skipped");
@@ -715,7 +716,7 @@ test("confirmation cannot replace a rule that also matches other addresses", asy
 });
 
 test("failed or disabled rule updates stop before sending and registration", async (t) => {
-  for (const update of [() => fail(502), () => ok({ enabled: false })]) {
+  for (const update of [() => fail(502), () => ok({ enabled: false }), () => ok({})]) {
     const f = setupFixture(t, {
       ...ready,
       ["GET " + route + "/rules?per_page=50"]: () => ok([{ ...workerRule, tag: "r1", enabled: false }]),

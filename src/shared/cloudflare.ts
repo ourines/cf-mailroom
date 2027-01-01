@@ -22,6 +22,7 @@ export interface InboxSetupInput {
   zone_id?: string;
   domain: string;
   local_part: string;
+  replace_existing_rule?: boolean;
 }
 
 interface Step<T extends string> {
@@ -31,7 +32,7 @@ interface Step<T extends string> {
 
 export interface InboxSetupSteps {
   routing: Step<"already_enabled" | "enabled">;
-  rule: Step<"created" | "already_configured" | "conflict">;
+  rule: Step<"created" | "replaced" | "already_configured" | "conflict">;
   sending: Step<"ready" | "enabled_pending_dns" | "manual_action_required">;
   registration: Step<"registered">;
 }

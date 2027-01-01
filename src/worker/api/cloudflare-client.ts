@@ -59,9 +59,11 @@ function safeApiMessage(value: unknown, token: string): string | null {
 }
 
 export function apiClient(fetcher: typeof fetch, token: string) {
-  return async function request<T>(path: string, body?: object | null): Promise<ApiResult<T>> {
+  return async function request<T>(
+    path: string, body?: object | null, method: "GET" | "POST" | "PUT" = body === undefined ? "GET" : "POST",
+  ): Promise<ApiResult<T>> {
     const response = await fetcher(rest + path, {
-      method: body === undefined ? "GET" : "POST",
+      method,
       redirect: "manual",
       headers: {
         Authorization: "Bearer " + token,
