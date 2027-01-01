@@ -87,6 +87,11 @@ test("scheduled handlers cannot be defined or exported in the Worker entry", () 
     "export const scheduled = run;",
     "export { run as scheduled };",
     'addEventListener("scheduled", run);',
+    'self.addEventListener("scheduled", run);',
+    "const worker = {}; worker.scheduled = run; export default worker;",
+    'const worker = {}; worker["scheduled"] = run; export default worker;',
+    "const scheduled = async () => {};",
+    "export default class Worker { scheduled() {} }",
   ]) {
     assert.throws(() => assertWorker(source), /remove .*scheduled/i, source);
   }
@@ -96,6 +101,8 @@ test("references to scheduled in comments, types and strings are harmless", () =
   assertWorker(`
     // async scheduled() {}
     type Event = { scheduled: boolean };
+    export type { Event as scheduled };
+    const scheduled = false;
     export default { fetch() { return new Response("scheduled: run"); } };
   `);
 });
@@ -112,6 +119,17 @@ test("every consumer needs an integer retry limit from 1 through 5 and a named D
   for (const dead_letter_queue of [undefined, "", "  ", 42]) {
     assert.throws(() => check({ ...second, dead_letter_queue }), /consumers\[1\].*non-empty dead_letter_queue/);
   }
+});
+
+test("environment overrides cannot bypass production rules", () => {
+  const check = overrides => assertProductionConfig({ ...production, env: { production: overrides } });
+  check({ main: "./src/worker/index.ts" });
+  assert.throws(() => check({ triggers: { crons: [] } }), /env\.production.*triggers\.crons/);
+  assert.throws(() => check({ durable_objects: {} }), /env\.production.*durable_objects/);
+  assert.throws(() => check({ queues: { consumers: [{}] } }), /env\.production.*max_retries/);
+  assert.throws(() => check({ r2_buckets: [] }), /env\.production.*RAW/);
+  assert.throws(() => check({ main: "dev.ts" }), /env\.production.*src\/worker\/index\.ts/);
+  assert.throws(() => check({ preview_urls: true }), /env\.production.*preview_urls/);
 });
 
 test("private mail storage requires the RAW R2 binding", () => {
