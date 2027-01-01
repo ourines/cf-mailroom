@@ -4,13 +4,13 @@ export type { ComposeAttemptResult } from "../../shared/types.ts";
 import {
   attachmentFingerprint,
   normalizeAttachments,
-  parseStagedAttachments,
+  parseStagedMessage,
   recordAttachmentStatements,
   sendableAttachments,
+  serializeStagedMessage,
   stageAttachments,
   type NormalizedAttachment,
   type OutboundAttachmentInput,
-  type StagedAttachment,
 } from "./attachments.ts";
 import { sendEmail, type SendEmailEnv } from "./send.ts";
 import { claimDailySendBudget } from "./send-budget.ts";
@@ -76,20 +76,25 @@ export async function sendNewEmailAttempt(
   }
 
   const inbox = await env.DB.prepare(
-    `SELECT m.id, m.address, d.status AS domain_status
+    `SELECT m.id, m.address, m.display_name, d.status AS domain_status
      FROM mailboxes m LEFT JOIN domains d ON d.id = m.domain_id
      WHERE m.id = ?`,
   )
     .bind(normalized.mailboxId)
-    .first<{ id: number; address: string; domain_status: "pending" | "active" | null }>();
+    .first<{
+      id: number;
+      address: string;
+      display_name: string | null;
+      domain_status: "pending" | "active" | null;
+    }>();
   if (!inbox) throw new ComposeIntentError("Inbox not found", 404);
   if (inbox.domain_status !== "active") {
     throw new ComposeIntentError("Inbox domain is not ready for outbound sending", 409);
   }
 
-  let staged: StagedAttachment[] = existing
-    ? parseStagedAttachments(existing.attachments)
-    : [];
+  const snapshot = existing && parseStagedMessage(existing.attachments);
+  const fromName = snapshot ? snapshot.fromName : inbox.display_name?.trim() || null;
+  let staged = snapshot?.attachments ?? [];
 
   if (!existing) {
     try {
@@ -111,7 +116,7 @@ export async function sendNewEmailAttempt(
           JSON.stringify(normalized.to),
           normalized.subject,
           normalized.text,
-          JSON.stringify(staged),
+          serializeStagedMessage(staged, fromName),
           normalized.actorId ?? null,
           normalized.oauthClientId ?? null,
           normalized.sentBy ?? "agent",
@@ -182,7 +187,7 @@ export async function sendNewEmailAttempt(
   if (!messageId) {
     try {
       ({ messageId } = await sendEmail(env, {
-        from: { address: inbox.address },
+        from: { address: inbox.address, name: fromName ?? undefined },
         to: normalized.to,
         subject: normalized.subject,
         text: normalized.text,
@@ -224,12 +229,13 @@ export async function sendNewEmailAttempt(
          (thread_id, message_id, references_ids, direction, sent_by,
           from_address, from_name, to_addresses, reply_to_addresses,
           subject, text_body, created_at)
-       VALUES (?, ?, '[]', 'outbound', ?, ?, NULL, ?, '[]', ?, ?, ?)`,
+       VALUES (?, ?, '[]', 'outbound', ?, ?, ?, ?, '[]', ?, ?, ?)`,
     ).bind(
       conversationId,
       messageId,
       normalized.sentBy ?? "agent",
       inbox.address,
+      fromName,
       JSON.stringify(normalized.to),
       normalized.subject,
       normalized.text,
@@ -288,7 +294,7 @@ function existingResult(
     existing.to_addresses !== JSON.stringify(intent.to) ||
     existing.subject !== intent.subject ||
     existing.text_body !== intent.text ||
-    attachmentFingerprint(parseStagedAttachments(existing.attachments)) !==
+    attachmentFingerprint(parseStagedMessage(existing.attachments).attachments) !==
       attachmentFingerprint(attachments) ||
     existing.actor_id !== (intent.actorId ?? null) ||
     existing.oauth_client_id !== (intent.oauthClientId ?? null) ||

@@ -89,7 +89,7 @@ class FakeDb {
     } else if (sql.includes("INSERT INTO threads")) {
       this.threads.set(args[0], { id: args[0], message_count: 0 });
     } else if (sql.includes("INSERT INTO messages")) {
-      this.messages.push({ thread_id: args[0], message_id: args[1], sent_by: args[2], to: args[4] });
+      this.messages.push({ thread_id: args[0], message_id: args[1], sent_by: args[2], from_name: args[4], to: args[5] });
     } else if (sql.includes("UPDATE threads") && sql.includes("message_count = 1")) {
       this.threads.get(args[2]).message_count = 1;
     } else if (sql.includes("SET status = 'sent'")) {

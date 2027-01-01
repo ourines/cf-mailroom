@@ -91,13 +91,28 @@ export function attachmentFingerprint(
   return JSON.stringify(attachments.map(metaOf));
 }
 
-export function parseStagedAttachments(raw: string | null | undefined): StagedAttachment[] {
-  if (!raw) return [];
+// Both attempt tables have one JSON field for staged data. Older attempts stored
+// just the attachment array and always sent from the bare address.
+export function serializeStagedMessage(attachments: StagedAttachment[], fromName: string | null): string {
+  return JSON.stringify(fromName ? { fromName, attachments } : attachments);
+}
+
+export function parseStagedMessage(raw: string | null | undefined): {
+  attachments: StagedAttachment[];
+  fromName: string | null;
+} {
+  const empty = { attachments: [], fromName: null };
+  if (!raw) return empty;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? (parsed as StagedAttachment[]) : [];
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return { attachments: parsed, fromName: null };
+    if (!Array.isArray(parsed?.attachments)) return empty;
+    return {
+      attachments: parsed.attachments,
+      fromName: typeof parsed.fromName === "string" ? parsed.fromName : null,
+    };
   } catch {
-    return [];
+    return empty;
   }
 }
 

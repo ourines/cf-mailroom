@@ -130,6 +130,9 @@ export function AgentSettings(props: {
 
   useEffect(() => {
     setBaseInstructions(mailbox?.agent_instructions ?? "");
+  }, [mailbox?.id, mailbox?.agent_instructions]);
+
+  useEffect(() => {
     setDeleteConfirmation(null);
     setLabelDeleteConfirmation(null);
     setDeleteInboxOpen(false);
@@ -366,6 +369,8 @@ export function AgentSettings(props: {
 
         {mailbox ? (
           <>
+            <SenderNameSettings key={mailbox.id} mailbox={mailbox} />
+
             {!mailbox.has_received && (
               <SettingsBlock
                 id="email-routing-heading"
@@ -1142,6 +1147,72 @@ function ListMessage(props: { icon?: React.ReactNode; tone?: "error"; children: 
       )}
       {props.children}
     </div>
+  );
+}
+
+function SenderNameSettings({ mailbox }: { mailbox: Mailbox }) {
+  const queryClient = useQueryClient();
+  const [draft, setDraft] = useState<string | null>(null);
+  const saved = mailbox.display_name ?? "";
+  const value = draft ?? saved;
+  const name = value.trim();
+  const save = useMutation({
+    mutationFn: () => updateMailbox(mailbox.id, { display_name: name || null }),
+    onSuccess: async () => {
+      await queryClient.invalidateQueries({ queryKey: ["mailboxes"] });
+      setDraft(null);
+    },
+  });
+  const canSave = name !== saved && !save.isPending;
+
+  return (
+    <SettingsBlock id="sender-name-heading" title="Sender name">
+      <form
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (canSave) save.mutate();
+        }}
+      >
+        <div className="flex items-center gap-2">
+          <Input
+            aria-labelledby="sender-name-heading"
+            aria-describedby="sender-name-preview"
+            placeholder="e.g. Footer Page Support"
+            maxLength={80}
+            value={value}
+            disabled={save.isPending}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              if (save.isError || save.isSuccess) save.reset();
+            }}
+            className="min-h-11 flex-1 bg-background placeholder:text-sm sm:max-w-sm"
+          />
+          <Button
+            type="submit"
+            disabled={!canSave}
+            className="min-h-11 min-w-20 transition-transform duration-150 ease-out active:scale-[0.97] motion-reduce:transition-none"
+          >
+            {save.isPending ? "Saving…" : "Save"}
+          </Button>
+        </div>
+        <p
+          id="sender-name-preview"
+          className="mt-2 text-[13px] leading-5 text-muted-foreground [overflow-wrap:anywhere]"
+        >
+          Preview: {name ? (
+            <>
+              <bdi className="font-medium text-foreground">{name}</bdi>{" "}
+              <span className="inline-block max-w-full">&lt;{mailbox.address}&gt;</span>
+            </>
+          ) : mailbox.address}
+        </p>
+        <div role="status" className="text-[13px] leading-5 text-muted-foreground">
+          {save.isError ? (
+            <span className="font-medium text-destructive">Couldn’t save the sender name. Try again.</span>
+          ) : save.isSuccess ? "Sender name saved." : null}
+        </div>
+      </form>
+    </SettingsBlock>
   );
 }
 
