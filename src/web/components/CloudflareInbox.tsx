@@ -8,7 +8,7 @@ import type { CloudflareZone, InboxSetupSteps } from "../../shared/cloudflare";
 import { isDomainName, isLocalPart } from "../../shared/inbox-address";
 import { ApiError, fetchCloudflareZones, setupCloudflareInbox } from "../api";
 import { CLOUDFLARE_EMAIL_SENDING_URL } from "../cloudflare-dashboard";
-import { cloudflareQueryOptions, splitInboxInput } from "../cloudflare";
+import { cloudflareQueryOptions, confirmedReplacement, splitInboxInput } from "../cloudflare";
 import { ConnectButton, zonesKey } from "./CloudflareConnection";
 
 export const setupKey = ["cloudflare", "setup-inbox"];
@@ -22,6 +22,7 @@ const labels = [
 
 function stepStyle(status: InboxSetupSteps[keyof InboxSetupSteps]["status"]) {
   switch (status) {
+    case "replaced": return { Icon: Check, text: "Replaced", color: "text-emerald-800" };
     case "failed": return { Icon: X, text: "Failed", color: "text-destructive" };
     case "skipped": return { Icon: Minus, text: "Skipped", color: "text-muted-foreground" };
     case "conflict": return { Icon: CircleAlert, text: "Conflict", color: "text-destructive" };
@@ -114,6 +115,7 @@ export function CloudflareInbox(props: {
   const [selected, setSelected] = useState("");
   const [custom, setCustom] = useState("");
   const [prefix, setPrefix] = useState("");
+  const [confirmReplace, setConfirmReplace] = useState(false);
   const [addressDraft, setAddressDraft] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -142,13 +144,21 @@ export function CloudflareInbox(props: {
   const error = setup.error instanceof ApiError ? setup.error : null;
   const steps = setup.data?.steps ?? error?.steps;
 
+  const address = localPart + "@" + domain;
+  const input = { zone_id: zone?.id, domain, local_part: localPart };
   const conflict = steps?.rule.status === "conflict";
+  const replacement = conflict && valid && !busy ? confirmedReplacement(input, setup.variables, confirmReplace) : null;
   const expired = Boolean(error?.reconnectRequired || (zones.error instanceof ApiError && zones.error.reconnectRequired));
   const { onExpired } = props;
   useEffect(() => { onExpired(expired); }, [expired, onExpired]);
 
-  function changePrefix(value: string) {
+  function resetSetup() {
+    setConfirmReplace(false);
     if (setup.isError) setup.reset();
+  }
+
+  function changePrefix(value: string) {
+    resetSetup();
     const split = splitInboxInput(value, zones.data?.zones ?? []);
     if (!split?.selected) {
       setAddressDraft(null);
@@ -179,7 +189,7 @@ export function CloudflareInbox(props: {
     <form className="min-w-0" onSubmit={(event) => {
       event.preventDefault();
       if (!valid || busy || conflict || setup.isSuccess) return;
-      setup.mutate({ zone_id: zone?.id, domain, local_part: localPart });
+      setup.mutate(input);
     }}>
       {!setup.isSuccess && (
         <fieldset className="min-w-0 space-y-3" disabled={busy}>
@@ -212,7 +222,7 @@ export function CloudflareInbox(props: {
                   className="mt-1.5 min-h-11" placeholder="example.com" autoComplete="off" autoCapitalize="none"
                   value={custom} onChange={(event) => {
                     setCustom(event.target.value);
-                    if (setup.isError) setup.reset();
+                    resetSetup();
                   }} required />
               )}
             </div>
@@ -221,7 +231,7 @@ export function CloudflareInbox(props: {
                 <DomainOptions zones={zones.data.zones} selected={selected} onSelect={(id) => {
                   setSelected(id);
                   setExpanded(false);
-                  if (setup.isError) setup.reset();
+                  resetSetup();
                   trigger.current?.focus();
                 }} />
               )}
@@ -243,15 +253,30 @@ export function CloudflareInbox(props: {
       <div className="my-4 min-w-0">
         {valid && (
           <output className="block text-base font-semibold tracking-tight tabular-nums [overflow-wrap:anywhere]">
-            {setup.data?.mailbox.address ?? localPart + "@" + domain}
+            {setup.data?.mailbox.address ?? address}
           </output>
         )}
-        {conflict && <p role="alert" className="mt-1 text-destructive">Choose a different prefix or domain.</p>}
         {!steps && <p className="mt-1 text-sm leading-5 text-muted-foreground [overflow-wrap:anywhere]">
-          Adds mail DNS records and routes only this address to {props.worker}. Existing rules stay in place.
+          Adds mail DNS records and routes only this address to {props.worker}. Replacing an existing rule requires confirmation.
         </p>}
       </div>
-      {steps ? <SetupResults steps={steps} /> : setup.isError && (
+      {conflict ? (
+        <div className="mb-4 text-sm [overflow-wrap:anywhere]">
+          <div role="alert" className="flex gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3">
+            <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" aria-hidden="true" />
+            <div className="min-w-0">
+              <h3 className="font-semibold">Routing rule conflict</h3>
+              <p className="mt-1">{steps.rule.detail} Replacing this rule will route mail to {props.worker}.</p>
+            </div>
+          </div>
+          <label className="mt-3 flex min-h-11 cursor-pointer items-start gap-2.5">
+            <input type="checkbox" checked={confirmReplace} disabled={busy}
+              className="mt-0.5 size-4 shrink-0 accent-destructive"
+              onChange={(event) => setConfirmReplace(event.target.checked)} />
+            <span>I understand this will replace the existing Cloudflare routing rule for <strong>{address}</strong>.</span>
+          </label>
+        </div>
+      ) : steps ? <SetupResults steps={steps} /> : setup.isError && (
         <p role="alert" className="mb-4 text-destructive">{error?.message ?? "Couldn’t configure this inbox. Try again."}</p>
       )}
 
@@ -272,9 +297,21 @@ export function CloudflareInbox(props: {
             <Button type="button" variant="ghost" className="min-h-11 active:scale-[0.97]" disabled={busy} onClick={props.onManual}>
               Set up manually
             </Button>
-            <Button type="submit" className="min-h-11 transition-transform active:scale-[0.97] motion-reduce:transition-none" disabled={!valid || busy || conflict}>
-              {setup.isPending ? "Configuring inbox…" : "Auto-configure & Add Inbox"}
-            </Button>
+            {conflict ? (
+              <Button type="button" variant="destructive" disabled={!replacement}
+                className="min-h-11 bg-red-700 text-white transition-transform hover:bg-red-800 active:scale-[0.97] disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100 motion-reduce:transition-none dark:bg-red-700 dark:hover:bg-red-800"
+                onClick={() => {
+                  if (!replacement) return;
+                  setConfirmReplace(false);
+                  setup.mutate(replacement);
+                }}>
+                Replace rule &amp; Add Inbox
+              </Button>
+            ) : (
+              <Button type="submit" className="min-h-11 transition-transform active:scale-[0.97] motion-reduce:transition-none" disabled={!valid || busy}>
+                {setup.isPending ? "Configuring inbox…" : "Auto-configure & Add Inbox"}
+              </Button>
+            )}
           </>
         )}
       </DialogFooter>

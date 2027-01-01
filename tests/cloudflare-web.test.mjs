@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { QueryClient } from "@tanstack/react-query";
-import { cloudflareQueryOptions, oauthFeedback, splitInboxInput } from "../src/web/cloudflare.ts";
+import { cloudflareQueryOptions, confirmedReplacement, oauthFeedback, splitInboxInput } from "../src/web/cloudflare.ts";
 
 test("Cloudflare queries opt out of workspace polling and automatic retries", () => {
   const client = new QueryClient({ defaultOptions: { queries: { refetchInterval: 30_000 } } });
@@ -24,6 +24,19 @@ test("inbox addresses select a zone or fill the custom domain without changing p
   assert.deepEqual(splitInboxInput(" Hi@ ", zones), { localPart: "hi", selected: null, custom: null });
   assert.deepEqual(splitInboxInput("Hi@bad domain", []), { localPart: "hi", selected: null, custom: null });
   assert.deepEqual(splitInboxInput("Hi@one@two", []), { localPart: "hi", selected: "custom", custom: "one@two" });
+});
+
+test("replacement consent applies only to the submitted prefix, domain and zone", () => {
+  const submitted = { zone_id: "z1", domain: "example.com", local_part: "support" };
+  assert.equal(confirmedReplacement(submitted, undefined, true), null);
+  assert.equal(confirmedReplacement(submitted, submitted, false), null);
+  for (const change of [{ local_part: "other" }, { domain: "example.org" }, { zone_id: "z2" }, { zone_id: undefined }]) {
+    assert.equal(confirmedReplacement({ ...submitted, ...change }, submitted, true), null);
+  }
+  assert.deepEqual(confirmedReplacement({ ...submitted }, submitted, true), {
+    ...submitted, replace_existing_rule: true,
+  });
+  assert.equal("replace_existing_rule" in submitted, false);
 });
 
 test("OAuth feedback cleans only callback parameters and never displays provider input", () => {

@@ -599,25 +599,136 @@ test("paginated mixed-case match honors the configured Worker and ready DNS", as
   assert.deepEqual(f.writes, []);
 });
 
-test("forward, disabled and other Worker rules are never overwritten or registered", async (t) => {
-  for (const fields of [
-    { actions: [{ type: "forward", value: ["private@example.com"] }] },
-    { enabled: false },
-    { actions: [{ type: "worker", value: ["another"] }] },
+test("forward, disabled and other Worker rules require confirmation before replacement or registration", async (t) => {
+  for (const [fields, detail] of [
+    [{ actions: [{ type: "forward", value: ["private@example.com"] }] }, "Forwards mail to private@example.com."],
+    [{ enabled: false }, "Rule is currently disabled."],
+    [{ actions: [{ type: "worker", value: ["another"] }] }, "Points to worker another."],
   ]) {
     const f = setupFixture(t, {
       ...ready,
-      ["GET " + route + "/rules?per_page=50"]: () => ok([{ ...workerRule, ...fields }]),
+      ["GET " + route + "/rules?per_page=50"]: () => ok([{ ...workerRule, tag: "r1", ...fields }]),
     });
     const res = await f.setup();
     assert.equal(res.status, 409);
     const body = await res.json();
-    assert.equal(body.steps.rule.status, "conflict");
-    assert.match(body.steps.rule.detail, /forward|disabled|another worker/i);
-    assert.doesNotMatch(JSON.stringify(body), /private@example/);
+    assert.equal(body.steps.routing.status, "already_enabled");
+    assert.deepEqual(body.steps.rule, { status: "conflict", detail });
+    assert.equal(body.steps.sending.status, "skipped");
     assert.equal(body.steps.registration.status, "skipped");
     assert.deepEqual(f.writes, []);
     assert.equal(f.sqlite.prepare("SELECT count(*) n FROM domains").get().n, 0);
+    assert.equal(f.sqlite.prepare("SELECT count(*) n FROM mailboxes").get().n, 0);
+  }
+});
+
+test("a conflict leaves DNS untouched when routing is off", async (t) => {
+  const f = setupFixture(t, {
+    ["GET " + route + "/rules?per_page=50"]: () => ok([{ ...workerRule, tag: "r1", enabled: false }]),
+  });
+  assert.equal((await f.setup()).status, 409);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.sqlite.prepare("SELECT count(*) n FROM domains").get().n, 0);
+});
+
+test("only boolean true can authorize replacing an existing rule", async (t) => {
+  const f = setupFixture(t, {
+    ...ready,
+    ["GET " + route + "/rules?per_page=50"]: () => ok([{ ...workerRule, tag: "r1", enabled: false }]),
+  });
+  for (const replace_existing_rule of [false, "true", 1, null, {}, [true]]) {
+    const res = await f.setup({ ...input, replace_existing_rule });
+    assert.equal(res.status, 409);
+    assert.equal((await res.json()).steps.rule.status, "conflict");
+  }
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.sqlite.prepare("SELECT count(*) n FROM mailboxes").get().n, 0);
+});
+
+test("confirmation replaces only the exact rule by tag, then checks sending and registers", async (t) => {
+  const f = setupFixture(t, {
+    ...ready,
+    ["GET " + route + "/rules?per_page=50"]: () => ok([
+      { tag: "catch_all", matchers: [{ type: "all" }] },
+      { tag: "other", matchers: [{ type: "literal", field: "to", value: "other@example.com" }] },
+    ], { total_pages: 2 }),
+    ["GET " + route + "/rules?per_page=50&page=2"]: () => ok([{
+      tag: "r1", id: "ignored", enabled: true,
+      matchers: [{ type: "literal", field: "to", value: "Support@EXAMPLE.com" }],
+      actions: [{ type: "forward", value: ["private@example.com"] }],
+    }]),
+    ["PUT " + route + "/rules/r1"]: () => ok(workerRule),
+  });
+  const res = await f.setup({ ...input, zone_id: "z1", replace_existing_rule: true });
+  assert.equal(res.status, 200);
+  assert.deepEqual(f.writes.map(([path, body]) => [path, JSON.parse(body)]), [
+    ["PUT " + route + "/rules/r1", workerRule],
+  ]);
+  const { steps, mailbox } = await res.json();
+  assert.deepEqual(steps.rule, {
+    status: "replaced", detail: "Replaced existing rule and routed this address to mailroom.",
+  });
+  assert.equal(steps.sending.status, "ready");
+  assert.equal(steps.registration.status, "registered");
+  assert.equal(mailbox.address, "support@example.com");
+});
+
+test("replacement uses id when tag is absent and does not rewrite a matching Worker", async (t) => {
+  let rule = { ...workerRule, id: "r2", enabled: false };
+  const f = setupFixture(t, {
+    ...ready,
+    ["GET " + route + "/rules?per_page=50"]: () => ok([rule]),
+    ["PUT " + route + "/rules/r2"]: () => ok(rule = { ...rule, enabled: true }),
+  });
+  const confirmed = { ...input, replace_existing_rule: true };
+  assert.equal((await (await f.setup(confirmed)).json()).steps.rule.status, "replaced");
+  assert.equal((await (await f.setup(confirmed)).json()).steps.rule.status, "already_configured");
+  assert.deepEqual(f.writes.map(([path]) => path), ["PUT " + route + "/rules/r2"]);
+});
+
+test("missing, invalid and reserved rule identifiers fail closed even with confirmation", async (t) => {
+  for (const ids of [{}, { tag: "", id: "valid" }, { tag: "../other" }, { id: "catch_all" }]) {
+    const f = setupFixture(t, {
+      ...ready,
+      ["GET " + route + "/rules?per_page=50"]: () => ok([{ ...workerRule, ...ids, enabled: false }]),
+    });
+    const res = await f.setup({ ...input, replace_existing_rule: true });
+    assert.equal(res.status, 502);
+    const { steps } = await res.json();
+    assert.equal(steps.rule.status, "failed");
+    assert.equal(steps.registration.status, "skipped");
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.sqlite.prepare("SELECT count(*) n FROM mailboxes").get().n, 0);
+  }
+});
+
+test("confirmation cannot replace a rule that also matches other addresses", async (t) => {
+  const f = setupFixture(t, {
+    ...ready,
+    ["GET " + route + "/rules?per_page=50"]: () => ok([{
+      ...workerRule, tag: "r1", enabled: false, matchers: [...workerRule.matchers, { type: "all" }],
+    }]),
+  });
+  const res = await f.setup({ ...input, replace_existing_rule: true });
+  assert.equal(res.status, 502);
+  assert.deepEqual(f.writes, []);
+  assert.equal(f.sqlite.prepare("SELECT count(*) n FROM mailboxes").get().n, 0);
+});
+
+test("failed or disabled rule updates stop before sending and registration", async (t) => {
+  for (const update of [() => fail(502), () => ok({ enabled: false }), () => ok({})]) {
+    const f = setupFixture(t, {
+      ...ready,
+      ["GET " + route + "/rules?per_page=50"]: () => ok([{ ...workerRule, tag: "r1", enabled: false }]),
+      ["PUT " + route + "/rules/r1"]: update,
+    });
+    const res = await f.setup({ ...input, replace_existing_rule: true });
+    assert.equal(res.status, 502);
+    const { steps } = await res.json();
+    assert.equal(steps.sending.status, "skipped");
+    assert.equal(steps.registration.status, "skipped");
+    assert.deepEqual(f.writes.map(([path]) => path), ["PUT " + route + "/rules/r1"]);
+    assert.equal(f.sqlite.prepare("SELECT count(*) n FROM mailboxes").get().n, 0);
   }
 });
 

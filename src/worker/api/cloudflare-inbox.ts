@@ -7,6 +7,10 @@ interface Zone { id: string; name: string; status?: string }
 interface Routing { name?: string; enabled: boolean; status?: string }
 interface Sender { id?: string; tag?: string; name: string; enabled: boolean }
 interface Rule {
+  tag?: string;
+  id?: string;
+  name?: string;
+  priority?: number;
   enabled: boolean;
   matchers: { type: string; field?: string; value?: string }[];
   actions: { type: string; value?: string[] }[];
@@ -22,7 +26,7 @@ export function parseSetupInput(body: Partial<InboxSetupInput> | null): InboxSet
   if (!isDomainName(domain) || !isLocalPart(local_part) || (zone_id !== undefined && !validId(zone_id))) {
     return null;
   }
-  return { zone_id, domain, local_part };
+  return { zone_id, domain, local_part, replace_existing_rule: body.replace_existing_rule === true };
 }
 
 async function* pages<T>(request: CloudflareClient, path: string, limit: number) {
@@ -73,31 +77,47 @@ export async function listZones(request: CloudflareClient) {
   return results;
 }
 
-async function ensureRule(
-  request: CloudflareClient, path: string, address: string, worker: string,
-): Promise<InboxSetupSteps["rule"]> {
+// Check for conflicts before making any writes, including enabling routing DNS.
+async function planRule(
+  request: CloudflareClient, path: string, address: string, worker: string, replaceExisting?: boolean,
+) {
   for await (const batch of pages<Rule>(request, path, 100)) {
     const rule = batch.find((item) => item.matchers.some((m) =>
       m.type === "literal" && m.field === "to" && m.value?.toLowerCase() === address,
     ));
     if (!rule) continue;
+    if (rule.matchers.length !== 1) throw new ProviderError(502);
     const action = rule.actions[0];
     if (rule.enabled === true && action?.type === "worker" && action.value?.[0] === worker) {
-      return { status: "already_configured", detail: "Already routed to " + worker + "." };
+      return { status: "already_configured", detail: "Already routed to " + worker + "." } as const;
     }
-    const reason = !rule.enabled ? "is disabled"
-      : action?.type === "forward" ? "forwards mail elsewhere"
-      : action?.type === "worker" ? "points to another Worker" : "has a different action";
-    return { status: "conflict", detail: "The existing rule " + reason + ". It was left unchanged." };
+    if (replaceExisting !== true) {
+      const detail = !rule.enabled ? "Rule is currently disabled."
+        : action?.type === "forward" && action.value?.length ? "Forwards mail to " + action.value.join(", ") + "."
+        : action?.type === "worker" && action.value?.[0] ? "Points to worker " + action.value[0] + "."
+        : "This address has a different routing action.";
+      return { status: "conflict", detail } as const;
+    }
+    const ruleId = rule.tag ?? rule.id;
+    // The catch-all endpoint shares the same path prefix as individual rules.
+    if (!validId(ruleId) || ruleId.toLowerCase() === "catch_all") throw new ProviderError(502);
+    return { method: "PUT", path: path + "/" + ruleId } as const;
   }
+  return { method: "POST", path } as const;
+}
 
-  const { result } = await request<Rule>(path, {
+async function ensureRule(
+  request: CloudflareClient, plan: { path: string; method: "POST" | "PUT" }, address: string, worker: string,
+): Promise<InboxSetupSteps["rule"]> {
+  const { result } = await request<Rule>(plan.path, {
     name: "Mailroom: " + address, enabled: true,
     matchers: [{ type: "literal", field: "to", value: address }],
     actions: [{ type: "worker", value: [worker] }],
-  });
-  if (result.enabled === false) throw new ProviderError(502);
-  return { status: "created", detail: "Routed this address to " + worker + "." };
+  }, plan.method);
+  if (result.enabled === false || (plan.method === "PUT" && result.enabled !== true)) throw new ProviderError(502);
+  return plan.method === "PUT"
+    ? { status: "replaced", detail: "Replaced existing rule and routed this address to " + worker + "." }
+    : { status: "created", detail: "Routed this address to " + worker + "." };
 }
 
 async function ensureSending(
@@ -188,7 +208,15 @@ export async function setupInbox(
     }
     if (result.enabled) {
       steps.routing = { status: "already_enabled", detail: "Incoming mail is already enabled." };
-    } else {
+    }
+    stage = "rule";
+    const plan = await planRule(request, path + "/routing/rules", address, worker, input.replace_existing_rule);
+    if (plan.status === "conflict") {
+      steps.rule = plan;
+      return { status: 409 as const, body: { error: plan.detail, steps } };
+    }
+    if (!result.enabled) {
+      stage = "routing";
       const enabled = await request<Routing>(path + "/routing/dns", { name: domain });
       if (enabled.result.enabled !== true) {
         throw new ProviderError(502, "api", null, null, "Email Routing remained disabled after enable request");
@@ -196,10 +224,7 @@ export async function setupInbox(
       steps.routing = { status: "enabled", detail: "Added the required mail DNS records." };
     }
     stage = "rule";
-    steps.rule = await ensureRule(request, path + "/routing/rules", address, worker);
-    if (steps.rule.status === "conflict") {
-      return { status: 409 as const, body: { error: steps.rule.detail, steps } };
-    }
+    steps.rule = plan.status === "already_configured" ? plan : await ensureRule(request, plan, address, worker);
     steps.sending = await ensureSending(request, path + "/sending/subdomains", domain);
     stage = "registration";
     const records = await register(db, domain, address);
