@@ -9,44 +9,77 @@ function parseConfig(text) {
   return config;
 }
 
-function assertProductionConfig(config) {
-  assert.ok(!Object.hasOwn(config.triggers ?? {}, "crons"), "Remove triggers.crons from wrangler.jsonc. Cron is forbidden.");
-  assert.ok(!Object.hasOwn(config, "durable_objects"), "Remove durable_objects from wrangler.jsonc.");
+function assertProductionConfig({ env, ...defaults }) {
+  assertEnvironment(defaults, "wrangler.jsonc");
+  for (const [name, overrides] of Object.entries(env ?? {})) {
+    assertEnvironment({ ...defaults, ...overrides }, `wrangler.jsonc env.${name}`);
+  }
+}
+
+function assertEnvironment(config, path) {
+  assert.ok(!Object.hasOwn(config.triggers ?? {}, "crons"), `${path} must remove triggers.crons. Cron is forbidden.`);
+  assert.ok(!Object.hasOwn(config, "durable_objects"), `${path} must remove durable_objects.`);
 
   const consumers = config.queues?.consumers ?? [];
-  assert.ok(Array.isArray(consumers), "Define queues.consumers as an array in wrangler.jsonc.");
+  assert.ok(Array.isArray(consumers), `${path} must define queues.consumers as an array.`);
   for (const [index, consumer] of consumers.entries()) {
-    const path = `wrangler.jsonc queues.consumers[${index}]`;
+    const location = `${path} queues.consumers[${index}]`;
     const retries = consumer?.max_retries;
-    assert.ok(Number.isInteger(retries) && retries >= 1 && retries <= 5,
-      `${path} must set max_retries to an integer from 1 to 5.`);
-    assert.ok(typeof consumer.dead_letter_queue === "string" && consumer.dead_letter_queue.trim(),
-      `${path} must set a non-empty dead_letter_queue for exhausted jobs.`);
+    assert.ok(
+      Number.isInteger(retries) && retries >= 1 && retries <= 5,
+      `${location} must set max_retries to an integer from 1 to 5.`,
+    );
+    assert.ok(
+      typeof consumer.dead_letter_queue === "string" && consumer.dead_letter_queue.trim(),
+      `${location} must set a non-empty dead_letter_queue for exhausted jobs.`,
+    );
   }
 
-  assert.ok(Array.isArray(config.r2_buckets) && config.r2_buckets.some(bucket => bucket?.binding === "RAW"),
-    "Bind a private R2 bucket as RAW in wrangler.jsonc for original emails and attachments.");
-  assert.ok(typeof config.main === "string" && config.main.trim() && !/dev\.ts|wrangler\.dev/i.test(config.main),
-    "Use src/worker/index.ts as main in wrangler.jsonc. Dev entries are for local use only.");
-  assert.ok(!/wrangler\.dev/i.test(JSON.stringify(config)), "Remove references to wrangler.dev.jsonc from wrangler.jsonc.");
-  assert.equal(config.preview_urls, false, "Set preview_urls to false in wrangler.jsonc.");
+  assert.ok(
+    Array.isArray(config.r2_buckets) && config.r2_buckets.some(bucket => bucket?.binding === "RAW"),
+    `${path} must bind a private R2 bucket as RAW for original emails and attachments.`,
+  );
+  assert.ok(typeof config.main === "string" && config.main.trim(), `${path} must use src/worker/index.ts as main.`);
+  // Check parsed values so a build command cannot select the dev config and comments remain harmless.
+  assert.ok(
+    !/dev\.ts|wrangler\.dev/i.test(JSON.stringify(config)),
+    `${path} must remove dev.ts and wrangler.dev references and use src/worker/index.ts as main.`,
+  );
+  assert.equal(config.preview_urls, false, `${path} must set preview_urls to false.`);
+}
+
+function handlerName(node) {
+  if (ts.isObjectLiteralElementLike(node) || ts.isClassElement(node) || ts.isFunctionDeclaration(node)) {
+    return node.name;
+  }
+  if (ts.isExportSpecifier(node) && !ts.isTypeOnlyExportDeclaration(node)) return node.name;
+  if (ts.isVariableDeclaration(node)) {
+    const exported = ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Export;
+    if (exported || (node.initializer && ts.isFunctionLike(node.initializer))) return node.name;
+  }
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+    return node.left.name ?? node.left.argumentExpression;
+  }
+  if (ts.isCallExpression(node)) {
+    const callee = node.expression.name ?? node.expression;
+    if (callee.text === "addEventListener") return node.arguments[0];
+  }
 }
 
 function assertWorker(source) {
-  const file = ts.createSourceFile("src/worker/index.ts", source, ts.ScriptTarget.Latest);
+  const file = ts.createSourceFile("src/worker/index.ts", source, ts.ScriptTarget.Latest, true);
 
   function visit(node) {
-    if (ts.isObjectLiteralElementLike(node) || ts.isClassElement(node) || ts.isFunctionDeclaration(node)
-      || ts.isVariableDeclaration(node) || ts.isExportSpecifier(node)) {
-      const name = node.name && ts.isComputedPropertyName(node.name) ? node.name.expression : node.name;
-      if (name?.text === "scheduled") return true;
+    const name = handlerName(node);
+    const key = name && ts.isComputedPropertyName(name) ? name.expression : name;
+    if (key?.text === "scheduled") {
+      const { line } = file.getLineAndCharacterOfPosition(key.getStart());
+      assert.fail(`${file.fileName}:${line + 1} Remove the scheduled handler. Cron is forbidden.`);
     }
-    if (ts.isCallExpression(node) && node.expression.getText(file).endsWith("addEventListener")
-      && node.arguments[0]?.text === "scheduled") return true;
-    return ts.forEachChild(node, visit);
+    ts.forEachChild(node, visit);
   }
 
-  assert.ok(!visit(file), "Remove the scheduled handler from src/worker/index.ts. Cron is forbidden.");
+  visit(file);
 }
 
 const production = {
@@ -143,8 +176,9 @@ test("production excludes dev entry points, dev config references and preview UR
   for (const main of ["src/worker/dev.ts", "./other.dev.ts", "wrangler.dev.jsonc"]) {
     assert.throws(() => assertProductionConfig({ ...production, main }), /use src\/worker\/index\.ts/i);
   }
-  const build = { command: "build --config wrangler.dev.jsonc" };
-  assert.throws(() => assertProductionConfig({ ...production, build }), /remove .*wrangler\.dev/i);
+  for (const command of ["build --config wrangler.dev.jsonc", "build src/worker/dev.ts"]) {
+    assert.throws(() => assertProductionConfig({ ...production, build: { command } }), /remove .*wrangler\.dev/i);
+  }
   for (const preview_urls of [undefined, true, "false"]) {
     assert.throws(() => assertProductionConfig({ ...production, preview_urls }), /set preview_urls to false/i);
   }
