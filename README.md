@@ -60,6 +60,26 @@ outbound email. The deploy button requires this repository to be public.
 Every step, plus updates, manual setup, and troubleshooting, is in the
 **[deployment guide](docs/deployment.md)**.
 
+### Optional one-click inbox setup
+
+To let Mailroom configure inboxes, [register a Cloudflare OAuth client](docs/deployment.md#automatic-setup-optional)
+once. Preview the callback URL and scopes with your app's origin.
+
+```sh
+npm run setup:cloudflare-oauth -- --print-token-url
+npm run setup:cloudflare-oauth -- --dry-run --origin https://mailroom.example.com
+```
+
+Open the token template, add **Account → OAuth Client → Edit**, and create a
+temporary token. Sign in to Wrangler separately, then set `CLOUDFLARE_API_TOKEN`
+in your shell. The next command creates the client and deploys both Worker
+secrets. Revoke the temporary token afterward.
+
+```sh
+npm run setup:cloudflare-oauth -- --write-secrets --origin https://mailroom.example.com
+unset CLOUDFLARE_API_TOKEN
+```
+
 ## How it works
 
 One Worker serves the web app, the API, inbound email, the draft queue, and the

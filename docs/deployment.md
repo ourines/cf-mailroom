@@ -117,9 +117,45 @@ Do not deploy `wrangler.dev.jsonc` or expose the local dev server publicly.
 
 ### Automatic setup (optional)
 
-Register a Cloudflare OAuth client with the exact callback URL
-`https://<app-host>/api/cloudflare/oauth/callback`. Keep this path behind Access.
-Allow the following scopes.
+From a local checkout with dependencies installed, sign in with
+`npx wrangler login` using an account that can edit the deployed Worker.
+
+1. Run `npm run setup:cloudflare-oauth -- --print-token-url`. Open the
+   [account token template](https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/)
+   link it prints. The template selects **Account Settings → Read** for account
+   discovery. Add **Account → OAuth Client → Edit** (`OAuth Client Write`) and
+   create a temporary token. If you know the permission group ID, pass
+   `--permission-group-id <id>` to preselect it.
+2. Preview the request offline. Use the origin you sign in to, without a path.
+   You can omit `--origin` if `wrangler.jsonc` has one custom domain.
+
+   ```sh
+   npm run setup:cloudflare-oauth -- --dry-run --origin https://mailroom.example.com
+   ```
+
+3. Set `CLOUDFLARE_API_TOKEN` in your shell without saving it to a file or
+   shell history. Avoid passing tokens on the command line, where npm can
+   echo them. If the token can access multiple accounts, choose one when
+   prompted or pass `--account-id <id>`. Check the Worker name in
+   `wrangler.jsonc` before continuing. Each
+   [`wrangler secret put`](https://developers.cloudflare.com/workers/configuration/secrets/#via-wrangler)
+   uses your Wrangler login and deploys a new Worker version immediately.
+
+   ```sh
+   npm run setup:cloudflare-oauth -- --write-secrets --origin https://mailroom.example.com
+   unset CLOUDFLARE_API_TOKEN
+   ```
+
+4. Revoke the temporary token in the dashboard, even if setup failed.
+   The script prints the client ID and never displays the secret.
+   `--no-write-secrets` still creates a client. To use it later, rotate its
+   secret in the dashboard. Running the command again creates another client.
+
+To register the client manually, use the authorization code and refresh token
+grants, the `code` response type, `client_secret_basic`, and the exact callback
+URL `https://<app-host>/api/cloudflare/oauth/callback`. Keep this path behind
+Access. Allow the following scopes. Cloudflare adds `offline_access` for the
+refresh token grant.
 
 ```text
 offline_access user-details.read zone.read zone-settings.read zone-settings.write dns.read dns.write email-routing-rule.read email-routing-rule.write email-sending.read email-sending.write
