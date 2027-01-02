@@ -1,12 +1,12 @@
 import { Hono } from "hono";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { CLOUDFLARE_OAUTH_CALLBACK_PATH as callbackPath } from "../../shared/cloudflare-oauth.ts";
 import type { CloudflareStatus } from "../../shared/cloudflare.ts";
 import {
   configured, connect, connectedClient, disconnect, ProviderError, readConnection, scopes,
 } from "./cloudflare-client.ts";
 import { listZones, parseSetupInput, setupInbox } from "./cloudflare-inbox.ts";
 
-const callbackPath = "/api/cloudflare/oauth/callback";
 const stateTtl = 600;
 const defaultReturn = "/?settings=domains";
 const reconnect = { error: "Cloudflare is not connected", reconnect_required: true };
@@ -92,7 +92,7 @@ export function createCloudflareApi(fetcher: typeof fetch = fetch) {
     return c.redirect("https://dash.cloudflare.com/oauth2/auth?" + params);
   });
 
-  app.get("/oauth/callback", async (c) => {
+  app.get(callbackPath.slice("/api/cloudflare".length), async (c) => {
     const { origin } = new URL(c.req.url);
     let returnTo = defaultReturn;
     const finish = (reason?: string) => {

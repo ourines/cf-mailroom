@@ -1,12 +1,10 @@
+import { CLOUDFLARE_OAUTH_SCOPES as scopes } from "../../shared/cloudflare-oauth.ts";
+
+export { scopes };
+
 const oauth = "https://dash.cloudflare.com/oauth2/";
 const rest = "https://api.cloudflare.com/client/v4";
 const connectionKey = "cf_oauth_connection";
-export const scopes = [
-  "offline_access", "user-details.read", "zone.read", "zone-settings.read",
-  "zone-settings.write", "dns.read", "dns.write",
-  "email-routing-rule.read", "email-routing-rule.write",
-  "email-sending.read", "email-sending.write",
-];
 
 interface Connection {
   access_token: string;
