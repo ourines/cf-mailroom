@@ -32,10 +32,12 @@ type WorkspaceView = "inbox" | "archive" | "settings";
 type SettingsSection = "general" | "inboxes";
 
 export function App() {
+  const { search } = useLocation();
+  const home = new URLSearchParams(search).has("cf_oauth") ? "/settings/general" + search : "/inbox";
   return (
     <ComposeEmailProvider>
     <Routes>
-      <Route path="/" element={<Navigate to="/inbox" replace />} />
+      <Route path="/" element={<Navigate to={home} replace />} />
       <Route path="/inbox" element={<Workspace view="inbox" />} />
       <Route path="/inbox/:threadId" element={<Workspace view="inbox" />} />
       <Route path="/archive" element={<Workspace view="archive" />} />

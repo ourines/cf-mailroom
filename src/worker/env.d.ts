@@ -25,6 +25,9 @@ interface Env {
   AI: Ai;
   DRAFT_QUEUE: Queue<{ runId: number }>;
   OAUTH_KV: KVNamespace;
+  CLOUDFLARE_OAUTH_CLIENT_ID?: string;
+  CLOUDFLARE_OAUTH_CLIENT_SECRET?: string;
+  CLOUDFLARE_WORKER_NAME?: string;
   MCP_SEND_ENABLED?: string;
   MCP_DAILY_SEND_LIMIT?: string;
   VAPID_PUBLIC_KEY?: string;

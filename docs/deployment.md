@@ -115,6 +115,71 @@ Do not deploy `wrangler.dev.jsonc` or expose the local dev server publicly.
 
 ## 3. Connect your email domain
 
+### Automatic setup (optional)
+
+From a local checkout with dependencies installed, sign in with
+`npx wrangler login` using an account that can edit the deployed Worker.
+
+1. Run `npm run setup:cloudflare-oauth -- --print-token-url`. Open the
+   [account token template](https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/)
+   link it prints. The template selects **Account Settings → Read** for account
+   discovery. Add **Account → OAuth Client → Edit** (`OAuth Client Write`) and
+   create a temporary token. If you know the permission group ID, pass
+   `--permission-group-id <id>` to preselect it.
+2. Preview the request offline. Use the origin you sign in to, without a path.
+   You can omit `--origin` if `wrangler.jsonc` has one custom domain.
+
+   ```sh
+   npm run setup:cloudflare-oauth -- --dry-run --origin https://mailroom.example.com
+   ```
+
+3. Set `CLOUDFLARE_API_TOKEN` in your shell without saving it to a file or
+   shell history. Avoid passing tokens on the command line, where npm can
+   echo them. If the token can access multiple accounts, choose one when
+   prompted or pass `--account-id <id>`. Check the Worker name in
+   `wrangler.jsonc` before continuing. Each
+   [`wrangler secret put`](https://developers.cloudflare.com/workers/configuration/secrets/#via-wrangler)
+   uses your Wrangler login and deploys a new Worker version immediately.
+
+   ```sh
+   npm run setup:cloudflare-oauth -- --write-secrets --origin https://mailroom.example.com
+   unset CLOUDFLARE_API_TOKEN
+   ```
+
+4. Revoke the temporary token in the dashboard, even if setup failed.
+   The script prints the client ID and never displays the secret.
+   `--no-write-secrets` still creates a client. To use it later, rotate its
+   secret in the dashboard. Running the command again creates another client.
+
+To register the client manually, use the authorization code and refresh token
+grants, the `code` response type, `client_secret_basic`, and the exact callback
+URL `https://<app-host>/api/cloudflare/oauth/callback`. Keep this path behind
+Access. Allow the following scopes. Cloudflare adds `offline_access` for the
+refresh token grant.
+
+```text
+offline_access user-details.read zone.read zone-settings.read zone-settings.write dns.read dns.write email-routing-rule.read email-routing-rule.write email-sending.read email-sending.write
+```
+
+Set `CLOUDFLARE_OAUTH_CLIENT_ID` and `CLOUDFLARE_OAUTH_CLIENT_SECRET` as
+Worker secrets. If the deployed Worker has a different name, set
+`CLOUDFLARE_WORKER_NAME` to that name (default `mailroom`). Without both
+credentials the app uses manual setup. After adding scopes to an existing
+client, disconnect and reconnect to grant the new permissions.
+
+Only connect an account if everyone admitted by Access should be able to
+configure inboxes with it. The workspace shares one connection in `OAUTH_KV`.
+Choose **Settings → General → Connect Cloudflare**, then **Inboxes → Add inbox**.
+Check existing mail hosting before continuing. Automatic setup can enable Email
+Routing and add DNS records. It creates a rule for the exact address and leaves
+other rules in place. Resolve any address conflict before retrying. If sending
+is pending, check Email Sending in Cloudflare before sending a reply.
+
+**Disconnect** removes the saved authorization and attempts to revoke it.
+Existing DNS records, routing rules and registered inboxes stay in place.
+
+### Manual setup
+
 1. Enable **Email Routing** for the receiving domain and install the DNS records
    Cloudflare requests. Check existing mail hosting before changing MX records.
    Do not point a routing rule at the Worker yet.

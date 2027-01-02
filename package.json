@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "setup:cloudflare-oauth": "node scripts/setup-cloudflare-oauth.mjs",
     "build": "vite build",
     "check": "tsc -b",
     "test": "node --test --experimental-strip-types tests/*.test.mjs",
